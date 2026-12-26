@@ -1,0 +1,163 @@
+# Cut from scripts.yaml: only the away-mode scripts.
+heating_away_toggle:
+  alias: Heating Away Toggle
+  description: >-
+    The Heating dashboard's away mode
+    button. While away mode (input_boolean.heating_away_active) is on it calls
+    script.heating_away_end to cancel it. Otherwise, when
+    input_datetime.heating_away_until is in the future, it turns away mode on
+    (both *_schedule_wants_on sensors then read off), cancels a running towel
+    dry boost and firmware Boost 1h, and switches both relays off; automation
+    1795782922674 keeps them off and ends away mode at that time. An end time
+    that is not in the future starts nothing and raises persistent
+    notification `heating-away-not-started`. Logs under
+    homeassistant.components.automation.heating_away.
+  mode: single
+  sequence:
+  - if:
+    - condition: state
+      entity_id: input_boolean.heating_away_active
+      state: 'on'
+    then:
+    - action: script.heating_away_end
+      data:
+        reason: cancelled from the dashboard
+    - stop: Away mode cancelled.
+  - if:
+    - condition: template
+      value_template: >-
+        {{ state_attr('input_datetime.heating_away_until', 'timestamp') | float(0) <= now().timestamp() }}
+    then:
+    - action: persistent_notification.create
+      data:
+        notification_id: heating-away-not-started
+        title: Away mode
+        message: >-
+          Away mode did not start: pick an Away until time in the future, then
+          press the button again.
+    - action: system_log.write
+      data:
+        level: info
+        logger: homeassistant.components.automation.heating_away
+        message: 'Away mode not started: end time is not in the future.'
+    - stop: End time not in the future.
+  - action: persistent_notification.dismiss
+    data:
+      notification_id: heating-away-not-started
+  - action: input_boolean.turn_on
+    target:
+      entity_id: input_boolean.heating_away_active
+  # Let the wants-on sensors re-render and the controller import them, so a
+  # boost cancelled below ends with the relay off rather than on.
+  - delay:
+      seconds: 2
+  - if:
+    - condition: state
+      entity_id: input_boolean.towel_dry_boost_active
+      state: 'on'
+    then:
+    # Automation 1795705848591 then releases towel dry mode and restores the TRVs.
+    - action: input_boolean.turn_off
+      target:
+        entity_id: input_boolean.towel_dry_boost_active
+  - if:
+    - condition: state
+      entity_id: binary_sensor.hall_heating_controller_heating_boost_active
+      state: 'on'
+    then:
+    - action: button.press
+      continue_on_error: true
+      target:
+        entity_id: button.hall_heating_controller_heating_boost_cancel
+  - if:
+    - condition: state
+      entity_id: binary_sensor.hall_heating_controller_hot_water_boost_active
+      state: 'on'
+    then:
+    - action: button.press
+      continue_on_error: true
+      target:
+        entity_id: button.hall_heating_controller_hot_water_boost_cancel
+  - repeat:
+      for_each:
+      - switch.heating_controller_heating_relay
+      - switch.heating_controller_hot_water_relay
+      sequence:
+      - if:
+        - condition: template
+          value_template: "{{ is_state(repeat.item, 'on') }}"
+        then:
+        - action: switch.turn_off
+          continue_on_error: true
+          target:
+            entity_id: "{{ repeat.item }}"
+  - wait_template: >-
+      {{ is_state('switch.heating_controller_heating_relay', 'off')
+         and is_state('switch.heating_controller_hot_water_relay', 'off') }}
+    timeout: 10
+    continue_on_timeout: true
+  - action: system_log.write
+    data:
+      level: >-
+        {{ 'info' if is_state('switch.heating_controller_heating_relay', 'off')
+                     and is_state('switch.heating_controller_hot_water_relay', 'off') else 'warning' }}
+      logger: homeassistant.components.automation.heating_away
+      message: >-
+        Away mode started until
+        {{ state_attr('input_datetime.heating_away_until', 'timestamp') | float(0) | timestamp_custom('%Y-%m-%d %H:%M') }}:
+        Heating {{ states('switch.heating_controller_heating_relay') }},
+        Hot Water {{ states('switch.heating_controller_hot_water_relay') }}.
+heating_away_end:
+  alias: Heating Away End
+  description: >-
+    Ends away mode: turns
+    input_boolean.heating_away_active off, then presses the controller's
+    Heating and Hot Water Boost 1h buttons, so both channels run for an hour
+    from the end of away mode whatever the schedules want (Heating even with
+    every TRV satisfied). A Boost 1h already running is restarted, so it runs a
+    full hour from now. Afterwards each relay follows its schedule as after any
+    boost. Shared by script.heating_away_toggle (cancel) and automation
+    1795782922674 (end time reached). Does nothing unless away mode is on. If
+    the controller is unreachable a warning is logged and nothing retries.
+  mode: single
+  fields:
+    reason:
+      description: Why away mode ended, for the log line.
+      example: reached end time
+  sequence:
+  - condition: state
+    entity_id: input_boolean.heating_away_active
+    state: 'on'
+  - action: input_boolean.turn_off
+    target:
+      entity_id: input_boolean.heating_away_active
+  - delay:
+      seconds: 2
+  - action: button.press
+    continue_on_error: true
+    target:
+      entity_id: button.hall_heating_controller_heating_boost_1h
+  - action: button.press
+    continue_on_error: true
+    target:
+      entity_id: button.hall_heating_controller_hot_water_boost_1h
+  - wait_template: >-
+      {{ is_state('switch.heating_controller_heating_relay', 'on')
+         and is_state('switch.heating_controller_hot_water_relay', 'on')
+         and is_state('binary_sensor.hall_heating_controller_heating_boost_active', 'on')
+         and is_state('binary_sensor.hall_heating_controller_hot_water_boost_active', 'on') }}
+    timeout: 10
+    continue_on_timeout: true
+  - action: system_log.write
+    data:
+      level: >-
+        {{ 'info' if is_state('switch.heating_controller_heating_relay', 'on')
+                     and is_state('switch.heating_controller_hot_water_relay', 'on')
+                     and is_state('binary_sensor.hall_heating_controller_heating_boost_active', 'on')
+                     and is_state('binary_sensor.hall_heating_controller_hot_water_boost_active', 'on')
+           else 'warning' }}
+      logger: homeassistant.components.automation.heating_away
+      message: >-
+        Away mode ended ({{ reason | default('reached end time') }}):
+        Heating {{ states('switch.heating_controller_heating_relay') }},
+        Hot Water {{ states('switch.heating_controller_hot_water_relay') }}.

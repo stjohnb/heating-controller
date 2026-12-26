@@ -1,0 +1,56 @@
+(version 1)
+# Custom DRC rules for the heating-controller carrier board.
+# KiCad applies the LAST matching rule for each constraint type.
+# Net classes (heating-controller.kicad_pro): every /AC_* net is class
+# 'Mains'; everything else is SELV. The relay module's own contacts are not
+# carrier copper: the board keeps a copper rule area under it instead.
+
+# 1. Mains <-> SELV: 6 mm clearance and 6 mm creepage (basic/reinforced
+#    isolation at 230 V, pollution degree 2, FR-4 material group IIIb).
+(rule "mains_selv_clearance"
+  (condition "A.NetClass == 'Mains' && B.NetClass != 'Mains'")
+  (constraint clearance (min 6mm)))
+(rule "mains_selv_creepage"
+  (condition "A.NetClass == 'Mains' && B.NetClass != 'Mains'")
+  (constraint creepage (min 6mm)))
+
+# 2. Mains <-> mains (L vs N, live vs switched live): 2.5 mm.
+(rule "mains_mains_clearance"
+  (condition "A.NetClass == 'Mains' && B.NetClass == 'Mains'")
+  (constraint clearance (min 2.5mm)))
+
+# 3. Mains tracks carry up to the 3 A spur fuse rating.
+(rule "mains_track_width"
+  (condition "A.NetClass == 'Mains'")
+  (constraint track_width (min 2.5mm)))
+
+# 4. Declared SELV keepout: no mains copper within 10 mm of the CYD 5 V
+#    feed (J8), the relay module's coil feed (J11) or any test point.
+(rule "lv_connector_keepout"
+  (condition "A.NetClass == 'Mains' && (B.memberOfFootprint('J8') || B.memberOfFootprint('J11') || B.memberOfFootprint('TP*'))")
+  (constraint clearance (min 10mm)))
+
+# 5. Mounting holes: 6 mm from mains copper, so a metal M3 screw, washer or
+#    standoff (which may be earthed through the box) keeps mains clearance.
+#    This covers the relay module's standoff holes H5-H8 too.
+#    The earth link J3 (AC_PE) is exempt: it is earth itself.
+(rule "mains_mounting_hole"
+  (condition "A.NetClass == 'Mains' && A.NetName != '/AC_PE' && B.memberOfFootprint('H*')")
+  (constraint hole_clearance (min 6mm)))
+
+# 6. The relay module's mains (relay contact) end is not carrier copper, so
+#    rules 1-2 cannot see it. The board's 'relay-module-mains-halo' rule
+#    area covers that end of the module outline grown by 6 mm; no SELV
+#    track, via, pad or zone may touch it. Netless items (the module's
+#    standoff holes, the rule areas themselves) are not SELV copper.
+(rule "relay_module_mains_end"
+  (condition "A.NetClass != 'Mains' && A.NetName != '' && A.intersectsArea('relay-module-mains-halo')")
+  (constraint disallow track via pad zone))
+
+# 7. Mirror of rule 6 for the module's SELV (header) end: the
+#    'relay-module-selv-halo' rule area covers its outline from the top
+#    down to the boundary, grown by 6 mm; no mains track, via, pad or zone
+#    may touch it, on either copper layer. AC_PE is not exempt.
+(rule "relay_module_selv_end"
+  (condition "A.NetClass == 'Mains' && A.intersectsArea('relay-module-selv-halo')")
+  (constraint disallow track via pad zone))

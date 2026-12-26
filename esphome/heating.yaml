@@ -1,0 +1,2187 @@
+# ESPHome firmware for the heating controller, as installed 2026-11-08 and
+# updated over the air since. Snapshot: hostnames, room names, credential
+# settings and some comments were edited for publication. Monitoring reads the read-only Prometheus
+# `/metrics` endpoint, and the entity web UI sits behind single sign-on.
+#
+# Every action the firmware takes (each relay switch and each boost start and
+# end) is logged at INFO with tag `heating`, plus boot and each Home Assistant
+# API connection, so the lines reach the log store through HA's log
+# subscription. Relay switching itself is otherwise logged
+# only at DEBUG, which is not forwarded. Relay lines name what caused them:
+# `Heating Relay: ON source=ha` (HA, the web UI, or the boot-time release),
+# `source=touch` (the touchscreen), `source=boost` (Boost 1h starting,
+# running out or cancelled from the HA cancel buttons) or `source=local` (the
+# cached schedule, with HA down). The Away +24h button
+# logs `Away +24h: requested` (then fires HA event
+# `esphome.heating_away_plus_24h`) or `Away +24h: ignored, HA offline`; the
+# offline line reaches serial only, as HA is not subscribed then.
+#
+# Touch UI: three LVGL pages (Main, Tank, Radiators) with a page bar along
+# the bottom. The enclosure lid hides the top 24 px, so nothing sits there.
+# Main shows, per relay, its name, an on/off switch, Boost 1h and one schedule
+# line ("On until 19:30", "Boost until 14:05", or "Local: On until 19:30"
+# with HA offline), a full-width Away +24h button (starts away mode for 24 h, or
+# moves its end 24 h later, via HA automation 1797146645708; it shows the
+# away end time while on and ignores a tap that only woke or brightened the
+# screen), and a footer row with Wi-Fi bars, a green/red Home Assistant dot
+# and the clock. Tank draws the hot-water cylinder horizontally with the five
+# probe readings around it, an arrow from each to its pipe, a Hot/Warm/Cold
+# headline and "Heating now", plus "HA offline", "node down" and "no data"
+# markers. Radiators lists the six TRVs (Office, Front bed, Bed 3, Hall, Main
+# bed, Dresser: now, setpoint, valve dot), display only. The backlight dims after 60 s idle and
+# sleeps after 5 minutes or when the hall closet door closes; a tap or the door opening wakes it.
+#
+# Schedule: edited only in HA. The HA Scheduler integration (UI-managed
+# switch.schedule_* entities) switches the relays itself while HA is up; this
+# device imports its next transition and "wants on" state (template sensors in
+# configuration.yaml) for display and for Boost. It also keeps a copy of both
+# channels' whole week and of away mode's end in flash (the *_export template
+# sensors), and runs that copy from its own clock once HA has been unreachable
+# for 5 minutes, until HA reconnects (script local_tick). It then acts only when
+# the cached wanted state changes from what it was while HA was in charge, so a
+# manual toggle holds until the next transition either way. With no valid clock,
+# or no cached copy, it switches nothing: the faceplate HAND/OFF toggles are the
+# manual fallback. TRV demand and towel dry mode are HA-only and not applied
+# offline.
+# Boost 1h turns a relay on for 60 minutes; when it ends the relay stays on if
+# the schedule in charge (HA's, or the cached one with HA down) wants it on,
+# otherwise it goes off. The `Heating Boost Active`
+# binary sensor exports whether a Heating boost is running, so HA automation
+# 1794517430775 (which holds the Heating relay off while every radiator TRV is
+# satisfied) never cuts a boost short. `Hot Water Boost Active` and the
+# `Heating Boost Until` / `Hot Water Boost Until` text sensors (local HH:MM)
+# are display-only, for the Heating dashboard.
+substitutions:
+  # Display settings confirmed correct by the owner on 2026-11-05 (bench
+  # report): ILI9341, no colour inversion, this landscape transform.
+  display_model: ILI9341
+  display_invert_colors: "false"
+  # Landscape 320x240, USB connector on the right.
+  display_swap_xy: "true"
+  display_mirror_x: "true"
+  display_mirror_y: "true"
+  # Touch transform and raw XPT2046 range at the panel edges, from the owner's
+  # 2026-11-05 bring-up readings: x was mirrored and its range too wide.
+  touch_swap_xy: "true"
+  touch_mirror_x: "true"
+  touch_mirror_y: "true"
+  touch_x_min: "400"
+  touch_x_max: "3500"
+  touch_y_min: "340"
+  touch_y_max: "3800"
+  # The enclosure lid's window is centred on the mounting holes, but the glass
+  # sits 2.5-3 mm off-centre, so the lid hides about 8 px at the right edge.
+  # No text or tap target goes within 12 px of it (x + width <= 308) until the
+  # lid is reprinted with `window_off_x`. The layout below hard-codes that.
+  # The lid's top edge also hides the top of the glass: nothing on a page sits
+  # above y 24 (the old status line at y 2-18 was invisible once installed).
+
+esphome:
+  name: heating
+  friendly_name: Heating Controller
+  # Runs after every component (including lvgl) has set up: only from here on
+  # do triggers touch the LVGL widgets, which do not exist before lvgl's
+  # setup, while the relays' ALWAYS_OFF release publishes earlier. Both relays
+  # start off; automation 1794162108979 re-applies the HA schedule once HA
+  # reconnects, or local_tick applies the cached one after 5 minutes without HA.
+  on_boot:
+    priority: -100
+    then:
+      - globals.set:
+          id: ui_ready
+          value: "true"
+      - script.execute: refresh_ui
+      - script.execute: refresh_tanks
+      - script.execute: refresh_rads
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: !secret esphome_heating_api_key
+  # ESPHome's default reboots after 15 minutes with no API client. That would
+  # drop both relays (ALWAYS_OFF), the clock and any boost every 15 minutes
+  # while HA is down, just when the cached schedule is in charge. `wifi:` needs
+  # no such line: with an `ap:` configured it never reboots on lost Wi-Fi.
+  reboot_timeout: 0s
+  # Boot-time lines are logged before HA has subscribed to this device's logs,
+  # so they only appear on serial. This line, logged once HA's log
+  # subscription is in place, is the boot record the log store holds.
+  on_client_connected:
+    - delay: 5s
+    - logger.log:
+        tag: heating
+        level: INFO
+        format: "HA API client %s connected: reset_reason=%s uptime=%lus"
+        args:
+          - 'client_info.c_str()'
+          - 'id(reset_reason).state.c_str()'
+          - '(unsigned long) (millis() / 1000)'
+    # Switches made while HA was away reached serial only; this is their record
+    # in the log store. local_tick set local_run_s when it handed back.
+    - lambda: |-
+        if (id(local_run_s) == 0) return;
+        ESP_LOGI("heating", "Local schedule: handed back to HA after %lus, %u relay switches",
+                 (unsigned long) id(local_run_s), (unsigned) id(local_switch_count));
+        id(local_run_s) = 0;
+        id(local_switch_count) = 0;
+
+ota:
+  - platform: esphome
+    password: !secret esphome_heating_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Heating Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+
+# Both platforms set the same system clock, so `ha_time.now()` is valid once
+# either has synced. It drives the footer clock, "Boost until HH:MM" and, while
+# HA is down, the cached schedule (local_tick), which switches the relays from
+# it. With neither synced local_tick does nothing.
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: Europe/London
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: local_tick
+          - script.execute: refresh_ui
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/London
+
+# relay_source: who caused the next relay change, for its INFO log line.
+# Defaults to `ha`; touch and boost set it just before switching (and only
+# when the relay will actually change), and each relay trigger resets it to
+# `ha` once logged. A web UI toggle also logs as `ha`: ESPHome cannot tell a
+# web_server turn_on/turn_off from an API call, so `ha` means "HA or web UI".
+# local_tick sets it to `local` the same way.
+# *_boost_until: millis() deadline of a running Boost 1h, 0 when none.
+# coil_ref: the coil-high probe at the previous 300 s tick. coil_rising latches
+# whether the last full 5-minute delta was >= 0.5 C, for the Tank page's
+# "Heating now" (so the label does not drop right after each sample).
+globals:
+  - id: relay_source
+    type: std::string
+    restore_value: false
+    initial_value: '"ha"'
+  - id: ui_ready
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: heat_boost_until
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: hw_boost_until
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: coil_ref
+    type: float
+    restore_value: false
+    initial_value: "NAN"
+  - id: coil_rising
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  # screen_dimmed: the backlight is at 20 % or off (set by the 60 s idle dim
+  # and sleep_screen, cleared by wake_screen and by each touch press).
+  # wake_tap: the current touch started on a dimmed or sleeping screen, so the
+  # Away +24h button ignores its click.
+  - id: screen_dimmed
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: wake_tap
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  # The cached schedule, in flash so it survives a reboot with HA down. Written
+  # only when a received value differs (script cache_store), to spare the flash.
+  # heat_cache / hw_cache: the export sensors' text ("v1 7F:1000-1030"); empty
+  # = never received, a bare "v1" = nothing scheduled. away_until: epoch away
+  # mode ends, 0 when off. cache_updated: epoch of the last stored change, 0 =
+  # never, 1 = stored before the clock was set (local_tick then stamps it).
+  - id: heat_cache
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 254
+  - id: hw_cache
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 254
+  - id: away_until
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: cache_updated
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  # ha_lost_ms: millis() when api_status last went off (0 = boot).
+  # local_active: the cached schedule is in charge, since local_since_ms.
+  # local_run_s: length of a local run that just ended, until it is logged.
+  # local_switch_count: relay switches made in it.
+  # *_wants_now: what the cache wants this minute. *_last_wants: what it wanted
+  # when HA last had control, or at the last local tick once in charge.
+  # *_local_line: the Main page's offline schedule line.
+  - id: ha_lost_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: local_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: local_since_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: local_run_s
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: local_switch_count
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: heat_wants_now
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: hw_wants_now
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: heat_last_wants
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: hw_last_wants
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: heat_local_line
+    type: std::string
+    restore_value: false
+  - id: hw_local_line
+    type: std::string
+    restore_value: false
+
+script:
+  # Stores one value received from HA's export sensors (ch 0 = Heating week,
+  # 1 = Hot Water week, 2 = away end) if it is valid and differs. `invalid`
+  # keeps the cached week; anything else (unavailable, unknown) is ignored.
+  - id: cache_store
+    mode: queued
+    parameters:
+      ch: int
+      value: string
+    then:
+      - lambda: |-
+          const char *name = ch == 0 ? "Heating" : ch == 1 ? "Hot Water" : "Away end";
+          if (ch == 2) {
+            if (value.empty() || value.size() > 10 || value.find_first_not_of("0123456789") != std::string::npos) return;
+            uint32_t until = strtoul(value.c_str(), nullptr, 10);
+            if (until == id(away_until)) return;
+            id(away_until) = until;
+          } else {
+            if (value == "invalid") {
+              ESP_LOGW("heating", "Schedule cache: %s export invalid, keeping cache", name);
+              return;
+            }
+            if (value != "v1" && value.rfind("v1 ", 0) != 0) return;
+            // Longer would not be saved to flash (max_restore_data_length).
+            if (value.size() > 254) return;
+            std::string &cache = ch == 0 ? id(heat_cache) : id(hw_cache);
+            if (value == cache) return;
+            cache = value;
+          }
+          ESPTime now = id(ha_time).now();
+          id(cache_updated) = now.is_valid() ? (uint32_t) now.timestamp : 1;
+          ESP_LOGI("heating", "Schedule cache: %s updated", name);
+          id(cache_updated_txt).update();
+
+  # The cached schedule: every minute, and whenever HA connects or drops.
+  # Works out what each channel's cached week wants now and when that next
+  # changes, for the Main page and boost_end. While HA is connected it switches
+  # nothing. Once HA has been gone for 300 s (a Core restart takes 30-60 s) it
+  # is in charge: it switches a relay when the wanted state differs from the
+  # last one recorded, so a manual toggle holds until the next transition. A
+  # running boost is left alone; boost_end settles that relay.
+  # Everything is parsed into a fixed array on the stack, to spare the heap.
+  - id: local_tick
+    then:
+      - lambda: |-
+          bool ha = id(api_status).state;
+          uint32_t ms = millis();
+          if (ha && id(local_active)) {
+            id(local_active) = false;
+            id(local_run_s) = std::max<uint32_t>(1, (ms - id(local_since_ms)) / 1000);
+          }
+          ESPTime now = id(ha_time).now();
+          if (!now.is_valid()) return;
+          if (id(cache_updated) == 1) {
+            id(cache_updated) = (uint32_t) now.timestamp;
+            id(cache_updated_txt).update();
+          }
+          // A dead HA host is noticed only when the API keepalive gives up,
+          // 150 s late. Recording the state wanted 3 minutes ago keeps a
+          // transition HA missed in that gap from looking already handled.
+          ESPTime before = ESPTime::from_epoch_local(now.timestamp - 180);
+
+          bool first = false;
+          if (!ha && !id(local_active) && ms - id(ha_lost_ms) >= 300000UL) {
+            first = true;
+            id(local_active) = true;
+            id(local_since_ms) = ms;
+            ESP_LOGI("heating", "Local schedule: in charge");
+          }
+
+          struct Slot {
+            uint8_t mask;  // bit 0 = Monday
+            uint16_t start, stop;  // minutes since midnight
+          };
+          static const char *const DAYS[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+          static const char *const MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+          struct Ch {
+            const std::string &cache;
+            std::string &line;
+            bool &wants_now, &last_wants;
+            uint32_t &boost;
+            switch_::Switch *relay;
+          };
+          Ch chs[2] = {
+            {id(heat_cache), id(heat_local_line), id(heat_wants_now), id(heat_last_wants),
+             id(heat_boost_until), id(heating_relay)},
+            {id(hw_cache), id(hw_local_line), id(hw_wants_now), id(hw_last_wants),
+             id(hw_boost_until), id(hotwater_relay)},
+          };
+          for (int c = 0; c < 2; c++) {
+            Ch &ch = chs[c];
+            Slot slots[32];
+            int n = 0;
+            const char *p = ch.cache.size() > 2 ? ch.cache.c_str() + 2 : "";
+            while (*p == ' ') {
+              char *end;
+              uint8_t mask = strtoul(p, &end, 16);
+              if (end == p || *end != ':') break;
+              p = end;
+              while ((*p == ':' || *p == ',') && n < 32) {
+                unsigned a, b;
+                if (sscanf(p + 1, "%4u-%4u", &a, &b) != 2) break;
+                slots[n++] = {mask, (uint16_t) (a / 100 * 60 + a % 100), (uint16_t) (b / 100 * 60 + b % 100)};
+                p += 10;
+              }
+            }
+            // A slot whose stop is not after its start runs to midnight, and
+            // on to stop the next morning under the start day's mask.
+            auto sched = [&](int day, int minute) {
+              int prev = (day + 6) % 7;
+              for (int i = 0; i < n; i++) {
+                const Slot &s = slots[i];
+                bool wraps = s.stop <= s.start;
+                if ((s.mask >> day & 1) && minute >= s.start && (wraps || minute < s.stop)) return true;
+                if (wraps && (s.mask >> prev & 1) && minute < s.stop) return true;
+              }
+              return false;
+            };
+            // ESPTime counts Sunday as 1.
+            auto wants_at = [&](const ESPTime &t) {
+              return t.timestamp >= (time_t) id(away_until) && sched((t.day_of_week + 5) % 7, t.hour * 60 + t.minute);
+            };
+            bool wants = wants_at(now);
+            ch.wants_now = wants;
+
+            char buf[48];
+            if (n == 0) {
+              snprintf(buf, sizeof(buf), "Local: nothing scheduled");
+            } else if (now.timestamp < (time_t) id(away_until)) {
+              ESPTime at = ESPTime::from_epoch_local((time_t) id(away_until));
+              // Whole days between the two dates, rounded: a clock change adds an hour.
+              int days = (int) ((at.timestamp - at.hour * 3600 - now.timestamp + now.hour * 3600 + 43200) / 86400);
+              char when[12] = "";
+              if (days == 1) {
+                snprintf(when, sizeof(when), " tomorrow");
+              } else if (days > 1 && days < 7) {
+                snprintf(when, sizeof(when), " %s", DAYS[(at.day_of_week + 5) % 7]);
+              } else if (days >= 7) {
+                snprintf(when, sizeof(when), " %u %s", (unsigned) at.day_of_month, MONTHS[at.month - 1]);
+              }
+              snprintf(buf, sizeof(buf), "Local: Away until %02d:%02d%s", at.hour, at.minute, when);
+            } else {
+              // The wanted state can change only at midnight or a slot edge.
+              int today = (now.day_of_week + 5) % 7, minute = now.hour * 60 + now.minute;
+              int next = -1, next_day = 0;
+              for (int d = 0; d <= 7 && next < 0; d++) {
+                for (int i = -1; i < 2 * n; i++) {
+                  int m = i < 0 ? 0 : i % 2 ? slots[i / 2].stop : slots[i / 2].start;
+                  if (d == 0 && m <= minute) continue;
+                  if ((next < 0 || m < next) && sched((today + d) % 7, m) != wants) {
+                    next = m;
+                    next_day = d;
+                  }
+                }
+              }
+              const char *state = wants ? "On" : "Off";
+              if (next < 0) {
+                snprintf(buf, sizeof(buf), "Local: %s", state);
+              } else {
+                snprintf(buf, sizeof(buf), "Local: %s until %02d:%02d%s%s", state, next / 60, next % 60,
+                         next_day ? " " : "",
+                         next_day == 0 ? "" : next_day == 1 ? "tomorrow" : DAYS[(today + next_day) % 7]);
+              }
+            }
+            ch.line = buf;
+
+            if (ha) {
+              ch.last_wants = wants_at(before);
+              continue;
+            }
+            if (!id(local_active)) continue;
+            bool change = wants != ch.last_wants;
+            // HA held Heating off for satisfied TRVs when it dropped. Nothing
+            // here tracks TRV demand, so release the hold.
+            if (first && c == 0 && wants && id(trv_hold).state) change = true;
+            ch.last_wants = wants;
+            if (!change || ch.boost != 0 || ch.relay->state == wants) continue;
+            id(relay_source) = "local";
+            id(local_switch_count) += 1;
+            if (wants) ch.relay->turn_on(); else ch.relay->turn_off();
+          }
+
+  # Wakes the screen: shared by the touch and hall closet door paths. ESPHome's
+  # lvgl.resume also restarts the LVGL inactivity timer (and redraws) when LVGL
+  # is not paused, so the 60 s dim and 300 s sleep run from this moment.
+  - id: wake_screen
+    then:
+      - globals.set:
+          id: screen_dimmed
+          value: "false"
+      - lvgl.resume:
+      - light.turn_on:
+          id: backlight
+          brightness: 100%
+
+  # Puts the screen to sleep: shared by the 300 s idle timeout and the hall
+  # closet door closing, so both end in an identical state.
+  - id: sleep_screen
+    then:
+      - globals.set:
+          id: screen_dimmed
+          value: "true"
+      - light.turn_off: backlight
+      - lvgl.pause:
+
+  # Ends one channel's boost (ch 0 = Heating, 1 = Hot Water): expiry from
+  # boost_tick (cancelled false) or a cancel button (cancelled true). Either
+  # way the relay stays on only if the schedule in charge wants it on: HA's
+  # while HA is connected, else the cached one if the clock is valid;
+  # otherwise it is released with source=boost. Queued so two channels
+  # ending in one tick both run.
+  - id: boost_end
+    mode: queued
+    parameters:
+      ch: int
+      cancelled: bool
+    then:
+      - lambda: |-
+          const char *name = ch == 0 ? "Heating" : "Hot Water";
+          switch_::Switch *relay = ch == 0 ? id(heating_relay) : id(hotwater_relay);
+          binary_sensor::BinarySensor *wants = ch == 0 ? id(heat_sched_wants_on) : id(hw_sched_wants_on);
+          const char *verb = cancelled ? "cancelled" : "ended";
+          if (ch == 0) id(heat_boost_until) = 0; else id(hw_boost_until) = 0;
+          if (id(api_status).state && wants->has_state() && wants->state) {
+            ESP_LOGI("heating", "Boost: %s %s, relay kept on by HA schedule", name, verb);
+          } else if (!id(api_status).state && id(ha_time).now().is_valid() &&
+                     (ch == 0 ? id(heat_wants_now) : id(hw_wants_now))) {
+            ESP_LOGI("heating", "Boost: %s %s, relay kept on by local schedule", name, verb);
+          } else {
+            ESP_LOGI("heating", "Boost: %s %s, relay released", name, verb);
+            if (relay->state) {
+              id(relay_source) = "boost";
+              relay->turn_off();
+            }
+          }
+
+  # Expires boosts (they run on millis(), so no clock is needed); boost_end
+  # then keeps or releases the relay.
+  - id: boost_tick
+    then:
+      - lambda: |-
+          uint32_t h = id(heat_boost_until), w = id(hw_boost_until);
+          if (h != 0 && (int32_t) (millis() - h) >= 0) id(boost_end).execute(0, false);
+          if (w != 0 && (int32_t) (millis() - w) >= 0) id(boost_end).execute(1, false);
+          id(refresh_ui).execute();
+
+  # Redraws the Main page: footer icons, clock, boost buttons and the
+  # schedule lines. No actions.
+  - id: refresh_ui
+    then:
+      - lambda: |-
+          if (!id(ui_ready)) return;
+          ESPTime now = id(ha_time).now();
+          bool tv = now.is_valid();
+          bool ha = id(api_status).state;
+          bool up = wifi::global_wifi_component->is_connected();
+          float rssi = id(wifi_rssi).state;
+          int bars = !up ? 0 : std::isnan(rssi) ? 1 : rssi >= -60 ? 3 : rssi >= -72 ? 2 : 1;
+          lv_obj_t *bar[3] = {id(wifi_bar_0), id(wifi_bar_1), id(wifi_bar_2)};
+          for (int i = 0; i < 3; i++) {
+            lv_obj_set_style_bg_color(bar[i], lv_color_hex(i < bars ? 0xFFFFFF : 0x505050), LV_PART_MAIN);
+          }
+          lv_obj_set_style_bg_color(id(ha_dot), lv_color_hex(ha ? 0x30C040 : 0xE03030), LV_PART_MAIN);
+          char buf[48];
+          if (tv) {
+            snprintf(buf, sizeof(buf), "%02d:%02d", now.hour, now.minute);
+          } else {
+            snprintf(buf, sizeof(buf), "time not set");
+          }
+          lv_label_set_text(id(clock_lbl), buf);
+          struct Ch {
+            uint32_t boost;
+            text_sensor::TextSensor *sched;
+            const std::string &cache, &local_line;
+            lv_obj_t *period_lbl, *boost_lbl;
+          };
+          Ch chs[2] = {
+            {id(heat_boost_until), id(heat_sched_text), id(heat_cache), id(heat_local_line),
+             id(heat_period_lbl), id(heat_boost_lbl)},
+            {id(hw_boost_until), id(hw_sched_text), id(hw_cache), id(hw_local_line),
+             id(hw_period_lbl), id(hw_boost_lbl)},
+          };
+          for (auto &c : chs) {
+            bool boosting = c.boost != 0 && (int32_t) (millis() - c.boost) < 0;
+            if (boosting) {
+              uint32_t left = c.boost - millis();
+              snprintf(buf, sizeof(buf), "Boost %um", (unsigned) (left / 60000 + 1));
+              lv_label_set_text(c.boost_lbl, buf);
+              if (tv) {
+                ESPTime end = ESPTime::from_epoch_local(now.timestamp + (time_t) (left / 1000));
+                snprintf(buf, sizeof(buf), "Boost until %02d:%02d", end.hour, end.minute);
+              }
+              lv_label_set_text(c.period_lbl, buf);
+              continue;
+            }
+            lv_label_set_text(c.boost_lbl, "Boost 1h");
+            const std::string &s = c.sched->state;
+            if (!ha && !tv) {
+              lv_label_set_text(c.period_lbl, "No clock - schedule paused");
+            } else if (!ha && c.cache.empty()) {
+              lv_label_set_text(c.period_lbl, "No local schedule (HA offline)");
+            } else if (!ha && !c.local_line.empty()) {
+              lv_label_set_text(c.period_lbl, c.local_line.c_str());
+            } else if (!ha || !c.sched->has_state() || s.empty() || s == "unavailable" || s == "unknown") {
+              lv_label_set_text(c.period_lbl, "Schedule --");
+            } else {
+              lv_label_set_text(c.period_lbl, s.c_str());
+            }
+          }
+          // Away +24h button. Imported values persist after a disconnect, so
+          // test HA first, as the schedule lines do.
+          const std::string &hs = id(heat_sched_text)->state;
+          if (!ha) {
+            lv_label_set_text(id(away_lbl), "Away +24h (HA offline)");
+          } else if (id(away_active)->has_state() && id(away_active)->state) {
+            if (hs.rfind("Away until", 0) == 0) {
+              snprintf(buf, sizeof(buf), "%s  +24h", hs.c_str());
+            } else {
+              snprintf(buf, sizeof(buf), "Away on  +24h");
+            }
+            lv_label_set_text(id(away_lbl), buf);
+          } else {
+            lv_label_set_text(id(away_lbl), "Away +24h");
+          }
+
+  # Redraws the Tank page. A value shows only when HA is connected, the
+  # hot-water node is up and the value is a number; otherwise "--", with one
+  # note giving the reason (HA offline, then node down, then no data). No age
+  # check: HA forwards a value only when it changes.
+  - id: refresh_tanks
+    then:
+      - lambda: |-
+          if (!id(ui_ready)) return;
+          sensor::Sensor *s[5] = {id(tank_hot_outlet), id(tank_secondary_return), id(tank_coil_high),
+                                  id(tank_coil_low), id(tank_overflow)};
+          lv_obj_t *val[5] = {id(tank_val_0), id(tank_val_1), id(tank_val_2), id(tank_val_3), id(tank_val_4)};
+          bool ha = id(api_status).state;
+          bool down = id(hw_node_down).state;
+          bool live = ha && !down;
+          bool missing = false;
+          for (int i = 0; i < 5; i++) {
+            char v[16] = "--";
+            if (live && !std::isnan(s[i]->state)) {
+              snprintf(v, sizeof(v), "%.1f°C", s[i]->state);
+            } else {
+              missing = true;
+            }
+            lv_label_set_text(val[i], v);
+          }
+          lv_label_set_text(id(tank_note), !ha ? "HA offline" : down ? "node down" : missing ? "no data" : "");
+          float hot = id(tank_hot_outlet).state;
+          const char *head = "--";
+          if (live && !std::isnan(hot)) head = hot >= 50.0f ? "Hot" : hot >= 40.0f ? "Warm" : "Cold";
+          lv_label_set_text(id(tank_headline), head);
+          float coil = id(tank_coil_high).state;
+          bool heating = live && id(hotwater_relay).state && !std::isnan(coil) && id(coil_rising);
+          lv_label_set_text(id(tank_heating_lbl), heating ? "Heating now" : "");
+
+  # Redraws the Radiators page (display only). A row shows values only when
+  # HA is connected and the TRV's climate entity is not unavailable/unknown;
+  # the numeric attributes are not trusted to go stale on their own. Valve
+  # dot orange while hvac_action is heating, grey otherwise. Rows run Office,
+  # Front bed, Bed 3, Hall, Main bed, Dresser.
+  - id: refresh_rads
+    then:
+      - lambda: |-
+          if (!id(ui_ready)) return;
+          struct Row {
+            sensor::Sensor *cur, *set;
+            text_sensor::TextSensor *st, *act;
+            lv_obj_t *l_cur, *l_set, *dot;
+          };
+          Row rows[6] = {
+            {id(rad_office_cur), id(rad_office_set),
+             id(rad_office_state), id(rad_office_action),
+             id(rad_cur_0), id(rad_set_0), id(rad_dot_0)},
+            {id(rad_front_bedroom_cur), id(rad_front_bedroom_set),
+             id(rad_front_bedroom_state), id(rad_front_bedroom_action),
+             id(rad_cur_1), id(rad_set_1), id(rad_dot_1)},
+            {id(rad_bedroom_3_cur), id(rad_bedroom_3_set),
+             id(rad_bedroom_3_state), id(rad_bedroom_3_action),
+             id(rad_cur_2), id(rad_set_2), id(rad_dot_2)},
+            {id(rad_hall_cur), id(rad_hall_set),
+             id(rad_hall_state), id(rad_hall_action),
+             id(rad_cur_3), id(rad_set_3), id(rad_dot_3)},
+            {id(rad_main_bedroom_cur), id(rad_main_bedroom_set),
+             id(rad_main_bedroom_state), id(rad_main_bedroom_action),
+             id(rad_cur_4), id(rad_set_4), id(rad_dot_4)},
+            {id(rad_dresser_cur), id(rad_dresser_set),
+             id(rad_dresser_state), id(rad_dresser_action),
+             id(rad_cur_5), id(rad_set_5), id(rad_dot_5)}
+          };
+          bool ha = id(api_status).state;
+          lv_obj_set_width(id(rad_hdr_now), ha ? 60 : 98);
+          lv_label_set_text(id(rad_hdr_now), ha ? "Now" : "HA offline");
+          lv_label_set_text(id(rad_hdr_set), ha ? "Set" : "");
+          char buf[24];
+          for (auto &r : rows) {
+            const std::string &st = r.st->state;
+            bool ok = ha && r.st->has_state() && !st.empty() && st != "unavailable" && st != "unknown";
+            if (!ok) {
+              lv_label_set_text(r.l_cur, "--");
+              lv_label_set_text(r.l_set, "--");
+              lv_obj_set_style_bg_color(r.dot, lv_color_hex(0x505050), LV_PART_MAIN);
+              continue;
+            }
+            auto num = [&](lv_obj_t *l, float v) {
+              if (std::isnan(v)) {
+                lv_label_set_text(l, "--");
+              } else {
+                snprintf(buf, sizeof(buf), "%.1f", v);
+                lv_label_set_text(l, buf);
+              }
+            };
+            num(r.l_cur, r.cur->state);
+            num(r.l_set, r.set->state);
+            bool open = r.act->has_state() && r.act->state == "heating";
+            lv_obj_set_style_bg_color(r.dot, lv_color_hex(open ? 0xFF8000 : 0x505050), LV_PART_MAIN);
+          }
+
+# Display bus (GPIO14/13/12) and touch bus (GPIO25/32/39) are separate on the
+# CYD. None of these pins are GPIO22/27, the relay outputs.
+spi:
+  - id: display_spi
+    clk_pin: GPIO14
+    mosi_pin: GPIO13
+    miso_pin:
+      number: GPIO12
+      # Strapping pin (flash voltage); the board wires it to the panel.
+      ignore_strapping_warning: true
+  - id: touch_spi
+    clk_pin: GPIO25
+    mosi_pin: GPIO32
+    miso_pin: GPIO39
+
+display:
+  - platform: ili9xxx
+    id: tft
+    spi_id: display_spi
+    model: ${display_model}
+    cs_pin:
+      number: GPIO15
+      ignore_strapping_warning: true
+    dc_pin:
+      number: GPIO2
+      ignore_strapping_warning: true
+    invert_colors: ${display_invert_colors}
+    dimensions:
+      width: 320
+      height: 240
+    transform:
+      swap_xy: ${display_swap_xy}
+      mirror_x: ${display_mirror_x}
+      mirror_y: ${display_mirror_y}
+    # LVGL owns drawing.
+    auto_clear_enabled: false
+    update_interval: never
+
+touchscreen:
+  - platform: xpt2046
+    id: touch
+    spi_id: touch_spi
+    cs_pin: GPIO33
+    interrupt_pin: GPIO36
+    threshold: 400
+    calibration:
+      x_min: ${touch_x_min}
+      x_max: ${touch_x_max}
+      y_min: ${touch_y_min}
+      y_max: ${touch_y_max}
+    transform:
+      swap_xy: ${touch_swap_xy}
+      mirror_x: ${touch_mirror_x}
+      mirror_y: ${touch_mirror_y}
+    # The press always comes before LVGL's click (on release), so wake_tap is
+    # settled before the Away +24h button's on_click reads it.
+    on_touch:
+      - lambda: |-
+          id(wake_tap) = id(screen_dimmed);
+          id(screen_dimmed) = false;
+    # A tap on a sleeping screen does nothing else (LVGL ignores it while paused).
+    on_release:
+      - script.execute: wake_screen
+
+output:
+  - platform: ledc
+    id: backlight_output
+    pin: GPIO21
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Backlight"
+    output: backlight_output
+    restore_mode: ALWAYS_ON
+
+
+# Layout: everything sits inside x + width <= 308 (320 - 12 px lid margin)
+# and below the 24 px band the lid hides at the top (see substitutions).
+# Pages own y 24-200; the page bar is y 206-238. The default font
+# (montserrat_14) is ASCII plus the degree sign, so text uses a plain hyphen.
+# Status icons are plain `obj` rectangles, so
+# no icon font is added to flash.
+lvgl:
+  displays:
+    - tft
+  touchscreens:
+    - touch
+  buffer_size: 25%
+  on_idle:
+    - timeout: 60s
+      then:
+        - globals.set:
+            id: screen_dimmed
+            value: "true"
+        - light.turn_on:
+            id: backlight
+            brightness: 20%
+    - timeout: 300s
+      then:
+        - script.execute: sleep_screen
+  top_layer:
+    widgets:
+      - button:
+          x: 4
+          y: 206
+          width: 96
+          height: 32
+          widgets:
+            - label:
+                align: CENTER
+                text: "Main"
+          on_click:
+            - lvgl.page.show: main_page
+      - button:
+          x: 106
+          y: 206
+          width: 96
+          height: 32
+          widgets:
+            - label:
+                align: CENTER
+                text: "Tank"
+          on_click:
+            - lvgl.page.show: tanks_page
+      - button:
+          x: 208
+          y: 206
+          width: 96
+          height: 32
+          widgets:
+            - label:
+                align: CENTER
+                text: "Radiators"
+          on_click:
+            - lvgl.page.show: radiators_page
+  pages:
+    - id: main_page
+      widgets:
+        - label:
+            x: 4
+            y: 30
+            width: 110
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "Heating"
+        - switch:
+            id: heat_sw
+            x: 118
+            y: 26
+            width: 56
+            height: 30
+            on_change:
+              - lambda: |-
+                  if (id(heating_relay).state != x) {
+                    id(relay_source) = "touch";
+                    if (x) id(heating_relay).turn_on(); else id(heating_relay).turn_off();
+                  }
+        - button:
+            x: 184
+            y: 24
+            width: 120
+            height: 34
+            widgets:
+              - label:
+                  id: heat_boost_lbl
+                  align: CENTER
+                  text: "Boost 1h"
+            on_click:
+              - button.press: heat_boost
+        - label:
+            id: heat_period_lbl
+            x: 4
+            y: 60
+            width: 300
+            long_mode: CLIP
+            text: "Schedule --"
+        - label:
+            x: 4
+            y: 90
+            width: 110
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "Hot Water"
+        - switch:
+            id: hw_sw
+            x: 118
+            y: 86
+            width: 56
+            height: 30
+            on_change:
+              - lambda: |-
+                  if (id(hotwater_relay).state != x) {
+                    id(relay_source) = "touch";
+                    if (x) id(hotwater_relay).turn_on(); else id(hotwater_relay).turn_off();
+                  }
+        - button:
+            x: 184
+            y: 84
+            width: 120
+            height: 34
+            widgets:
+              - label:
+                  id: hw_boost_lbl
+                  align: CENTER
+                  text: "Boost 1h"
+            on_click:
+              - button.press: hw_boost
+        - label:
+            id: hw_period_lbl
+            x: 4
+            y: 120
+            width: 300
+            long_mode: CLIP
+            text: "Schedule --"
+        # Away +24h: fires HA event
+        # esphome.heating_away_plus_24h; automation 1797146645708 starts away
+        # mode for 24 h or moves its end 24 h later. All away state lives in
+        # HA. A tap that only woke or brightened the screen is ignored.
+        - button:
+            x: 4
+            y: 142
+            width: 300
+            height: 34
+            widgets:
+              - label:
+                  id: away_lbl
+                  align: CENTER
+                  text: "Away +24h"
+            on_click:
+              - if:
+                  condition:
+                    lambda: "return !id(wake_tap);"
+                  then:
+                    - if:
+                        condition:
+                          binary_sensor.is_off: api_status
+                        then:
+                          - logger.log:
+                              tag: heating
+                              level: INFO
+                              format: "Away +24h: ignored, HA offline"
+                        else:
+                          - logger.log:
+                              tag: heating
+                              level: INFO
+                              format: "Away +24h: requested"
+                          - homeassistant.event:
+                              event: esphome.heating_away_plus_24h
+        # Footer row, y 182-200: Wi-Fi bars, Home Assistant dot, clock.
+        - obj:
+            id: wifi_bar_0
+            x: 4
+            y: 192
+            width: 5
+            height: 6
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 1
+            border_color: 0x909090
+            bg_color: 0x505050
+            bg_opa: COVER
+        - obj:
+            id: wifi_bar_1
+            x: 10
+            y: 188
+            width: 5
+            height: 10
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 1
+            border_color: 0x909090
+            bg_color: 0x505050
+            bg_opa: COVER
+        - obj:
+            id: wifi_bar_2
+            x: 16
+            y: 184
+            width: 5
+            height: 14
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 1
+            border_color: 0x909090
+            bg_color: 0x505050
+            bg_opa: COVER
+        - obj:
+            id: ha_dot
+            x: 30
+            y: 187
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xE03030
+            bg_opa: COVER
+        - label:
+            x: 48
+            y: 184
+            width: 120
+            long_mode: CLIP
+            text: "Home Assistant"
+        - label:
+            id: clock_lbl
+            x: 180
+            y: 184
+            width: 124
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "time not set"
+    - id: tanks_page
+      widgets:
+        # Horizontal cylinder (as installed), coil inside, pipe stubs, then
+        # an arrow from each reading to its pipe.
+        - obj:
+            x: 112
+            y: 96
+            width: 128
+            height: 60
+            radius: 30
+            pad_all: 0
+            scrollable: false
+            border_width: 2
+            border_color: 0x909090
+            bg_opa: TRANSP
+        - obj:
+            x: 126
+            y: 111
+            width: 20
+            height: 3
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xB87333
+            bg_opa: COVER
+        - obj:
+            x: 126
+            y: 129
+            width: 20
+            height: 3
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xB87333
+            bg_opa: COVER
+        - obj:
+            x: 126
+            y: 147
+            width: 20
+            height: 3
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xB87333
+            bg_opa: COVER
+        - obj:
+            x: 100
+            y: 111
+            width: 18
+            height: 3
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xB87333
+            bg_opa: COVER
+        - obj:
+            x: 108
+            y: 147
+            width: 18
+            height: 3
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xB87333
+            bg_opa: COVER
+        - obj:
+            x: 178
+            y: 80
+            width: 4
+            height: 16
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xC03020
+            bg_opa: COVER
+        - obj:
+            x: 178
+            y: 80
+            width: 28
+            height: 4
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0xC03020
+            bg_opa: COVER
+        - obj:
+            x: 150
+            y: 80
+            width: 4
+            height: 16
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x909090
+            bg_opa: COVER
+        - obj:
+            x: 128
+            y: 80
+            width: 26
+            height: 4
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x909090
+            bg_opa: COVER
+        - obj:
+            x: 157
+            y: 156
+            width: 4
+            height: 16
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x2F6FB0
+            bg_opa: COVER
+        - obj:
+            x: 133
+            y: 168
+            width: 28
+            height: 4
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x2F6FB0
+            bg_opa: COVER
+        - obj:
+            x: 240
+            y: 124
+            width: 24
+            height: 4
+            radius: 0
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x909090
+            bg_opa: COVER
+        - label:
+            id: tank_headline
+            x: 146
+            y: 102
+            width: 90
+            long_mode: CLIP
+            text_align: CENTER
+            text_font: montserrat_20
+            text: "--"
+        - label:
+            id: tank_heating_lbl
+            x: 146
+            y: 126
+            width: 90
+            long_mode: CLIP
+            text_align: CENTER
+            text: ""
+        - label:
+            id: tank_note
+            x: 100
+            y: 30
+            width: 112
+            long_mode: CLIP
+            text_align: CENTER
+            text_color: 0x909090
+            text: ""
+        - label:
+            x: 4
+            y: 30
+            width: 88
+            long_mode: CLIP
+            text: "Overflow"
+        - label:
+            id: tank_val_4
+            x: 4
+            y: 46
+            width: 88
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "--"
+        - label:
+            x: 216
+            y: 30
+            width: 92
+            long_mode: CLIP
+            text: "Hot outlet"
+        - label:
+            id: tank_val_0
+            x: 216
+            y: 46
+            width: 92
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "--"
+        - label:
+            x: 4
+            y: 96
+            width: 88
+            long_mode: CLIP
+            text: "Coil high"
+        - label:
+            id: tank_val_2
+            x: 4
+            y: 112
+            width: 88
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "--"
+        - label:
+            x: 4
+            y: 168
+            width: 88
+            long_mode: CLIP
+            text: "Coil low"
+        - label:
+            id: tank_val_3
+            x: 4
+            y: 184
+            width: 88
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "--"
+        - label:
+            x: 216
+            y: 168
+            width: 92
+            long_mode: CLIP
+            text: "Sec. return"
+        - label:
+            id: tank_val_1
+            x: 216
+            y: 184
+            width: 92
+            long_mode: CLIP
+            text_font: montserrat_20
+            text: "--"
+        - line:
+            x: 0
+            y: 0
+            width: 100%
+            height: 100%
+            line_width: 2
+            line_color: 0xC0C0C0
+            line_rounded: true
+            points:
+              - 74, 68
+              - 126, 82
+              - 119, 84
+              - 126, 82
+              - 121, 76
+        - line:
+            x: 0
+            y: 0
+            width: 100%
+            height: 100%
+            line_width: 2
+            line_color: 0xC0C0C0
+            line_rounded: true
+            points:
+              - 236, 68
+              - 208, 82
+              - 212, 76
+              - 208, 82
+              - 215, 83
+        - line:
+            x: 0
+            y: 0
+            width: 100%
+            height: 100%
+            line_width: 2
+            line_color: 0xC0C0C0
+            line_rounded: true
+            points:
+              - 74, 118
+              - 98, 112
+              - 93, 117
+              - 98, 112
+              - 91, 110
+        - line:
+            x: 0
+            y: 0
+            width: 100%
+            height: 100%
+            line_width: 2
+            line_color: 0xC0C0C0
+            line_rounded: true
+            points:
+              - 66, 172
+              - 104, 148
+              - 101, 155
+              - 104, 148
+              - 97, 148
+        - line:
+            x: 0
+            y: 0
+            width: 100%
+            height: 100%
+            line_width: 2
+            line_color: 0xC0C0C0
+            line_rounded: true
+            points:
+              - 254, 164
+              - 266, 126
+              - 268, 133
+              - 266, 126
+              - 260, 130
+    - id: radiators_page
+      widgets:
+        - label:
+            x: 4
+            y: 28
+            width: 88
+            long_mode: CLIP
+            text: "Room"
+        - label:
+            id: rad_hdr_now
+            x: 96
+            y: 28
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "Now"
+        - label:
+            id: rad_hdr_set
+            x: 168
+            y: 28
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "Set"
+        - label:
+            x: 260
+            y: 28
+            width: 48
+            long_mode: CLIP
+            text: "Valve"
+        - label:
+            x: 4
+            y: 50
+            width: 88
+            long_mode: CLIP
+            text: "Office"
+        - label:
+            id: rad_cur_0
+            x: 96
+            y: 50
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - label:
+            id: rad_set_0
+            x: 168
+            y: 50
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - obj:
+            id: rad_dot_0
+            x: 266
+            y: 52
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x505050
+            bg_opa: COVER
+        - label:
+            x: 4
+            y: 75
+            width: 88
+            long_mode: CLIP
+            text: "Front bed"
+        - label:
+            id: rad_cur_1
+            x: 96
+            y: 75
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - label:
+            id: rad_set_1
+            x: 168
+            y: 75
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - obj:
+            id: rad_dot_1
+            x: 266
+            y: 77
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x505050
+            bg_opa: COVER
+        - label:
+            x: 4
+            y: 100
+            width: 88
+            long_mode: CLIP
+            text: "Bed 3"
+        - label:
+            id: rad_cur_2
+            x: 96
+            y: 100
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - label:
+            id: rad_set_2
+            x: 168
+            y: 100
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - obj:
+            id: rad_dot_2
+            x: 266
+            y: 102
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x505050
+            bg_opa: COVER
+        - label:
+            x: 4
+            y: 125
+            width: 88
+            long_mode: CLIP
+            text: "Hall"
+        - label:
+            id: rad_cur_3
+            x: 96
+            y: 125
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - label:
+            id: rad_set_3
+            x: 168
+            y: 125
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - obj:
+            id: rad_dot_3
+            x: 266
+            y: 127
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x505050
+            bg_opa: COVER
+        - label:
+            x: 4
+            y: 150
+            width: 88
+            long_mode: CLIP
+            text: "Main bed"
+        - label:
+            id: rad_cur_4
+            x: 96
+            y: 150
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - label:
+            id: rad_set_4
+            x: 168
+            y: 150
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - obj:
+            id: rad_dot_4
+            x: 266
+            y: 152
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x505050
+            bg_opa: COVER
+        - label:
+            x: 4
+            y: 175
+            width: 88
+            long_mode: CLIP
+            text: "Dresser"
+        - label:
+            id: rad_cur_5
+            x: 96
+            y: 175
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - label:
+            id: rad_set_5
+            x: 168
+            y: 175
+            width: 60
+            long_mode: CLIP
+            text_align: RIGHT
+            text: "--"
+        - obj:
+            id: rad_dot_5
+            x: 266
+            y: 177
+            width: 12
+            height: 12
+            radius: 6
+            pad_all: 0
+            scrollable: false
+            border_width: 0
+            bg_color: 0x505050
+            bg_opa: COVER
+
+# ESPHome's entity web UI (v3) on port 80, behind a reverse proxy that handles
+# sign-in and injects this Basic credential, so a direct LAN request without it
+# is refused. The auth wraps every web_server_base handler, so it gates
+# /metrics and the captive portal too.
+# type: basic is explicit because ESPHome's default moves to digest in 2027.1.
+# No `local: true`: the board has no PSRAM and runs with ~160 KB free heap, so
+# the JS/CSS load from ESPHome's CDN instead of being embedded. `log: false`
+# drops the log stream (and its buffers). No web_server OTA platform is added,
+# so firmware cannot be uploaded here.
+web_server:
+  port: 80
+  version: 3
+  log: false
+  auth:
+    type: basic
+    username: !secret esphome_heating_web_username
+    password: !secret esphome_heating_web_password
+
+# Serves /metrics (esphome_sensor_value, esphome_switch_value, ...) on port 80
+# through web_server_base, behind the web_server: Basic auth above. Read-only.
+prometheus:
+
+debug:
+  update_interval: 30s
+
+interval:
+  # The markers, the footer and the clock need a redraw even when no value
+  # arrives; the tick also expires boosts.
+  - interval: 30s
+    then:
+      - script.execute: refresh_tanks
+      - script.execute: refresh_rads
+      - script.execute: boost_tick
+      - component.update: heat_boost_until_txt
+      - component.update: hw_boost_until_txt
+  # The 5-minute reference for the Tank page's "Heating now".
+  - interval: 300s
+    then:
+      - lambda: |-
+          float c = id(tank_coil_high).state;
+          id(coil_rising) = !std::isnan(c) && !std::isnan(id(coil_ref)) && c - id(coil_ref) >= 0.5f;
+          id(coil_ref) = c;
+      - script.execute: refresh_tanks
+
+binary_sensor:
+  - platform: status
+    id: api_status
+    name: "Status"
+    on_state:
+      - lambda: "if (!x) id(ha_lost_ms) = millis();"
+      - script.execute: local_tick
+      - script.execute: refresh_ui
+      - script.execute: refresh_tanks
+      - script.execute: refresh_rads
+
+  # HA's template: on after the hot-water node's hot outlet probe has been
+  # unavailable for 15 minutes. No name, so not re-exported to HA.
+  - platform: homeassistant
+    id: hw_node_down
+    entity_id: binary_sensor.hot_water_sensors_unavailable
+    on_state:
+      - script.execute: refresh_tanks
+
+  # On while the HA Scheduler currently wants each relay on (template
+  # binary sensors in configuration.yaml). Read when a boost ends.
+  - platform: homeassistant
+    id: heat_sched_wants_on
+    entity_id: binary_sensor.heating_schedule_wants_on
+    on_state:
+      - script.execute: refresh_ui
+  - platform: homeassistant
+    id: hw_sched_wants_on
+    entity_id: binary_sensor.hot_water_schedule_wants_on
+    on_state:
+      - script.execute: refresh_ui
+
+  # On while away mode is on, for the
+  # Away +24h button's label. No name, so not re-exported to HA.
+  - platform: homeassistant
+    id: away_active
+    entity_id: input_boolean.heating_away_active
+    on_state:
+      - script.execute: refresh_ui
+
+  # On while HA holds the Heating relay off because every radiator TRV is
+  # satisfied (automation 1794517430775). local_tick releases that hold when it
+  # takes over. No name, so not re-exported to HA.
+  - platform: homeassistant
+    id: trv_hold
+    entity_id: input_boolean.heating_held_off_by_trvs
+
+  # On while the cached schedule is in charge (HA down for 5 minutes). HA can
+  # never see it on; Prometheus scrapes it straight from the device.
+  - platform: template
+    id: local_schedule_active
+    name: "Local Schedule Active"
+    lambda: "return id(local_active);"
+
+  # On while a Heating Boost 1h is running (heat_boost_until set; boost_tick
+  # and any relay turn-off clear it). Exported to HA so automation
+  # 1794517430775 leaves the relay on for the boost's full hour.
+  # Display/report only.
+  - platform: template
+    id: heat_boost_active
+    name: "Heating Boost Active"
+    lambda: "return id(heat_boost_until) != 0;"
+
+  # Same for Hot Water; display-only (no automation reads it).
+  - platform: template
+    id: hw_boost_active
+    name: "Hot Water Boost Active"
+    lambda: "return id(hw_boost_until) != 0;"
+
+  # ZHA contact in HA, on = open. Opening wakes the screen like a tap; closing
+  # sleeps it. No name, so not re-exported. Nothing arrives with HA down, so
+  # tap-to-wake and the idle timer stand.
+  - platform: homeassistant
+    id: hall_closet_door
+    entity_id: binary_sensor.hall_closet_door
+    on_press:
+      - script.execute: wake_screen
+    on_release:
+      - logger.log:
+          tag: heating
+          level: INFO
+          format: "Screen: off, hall closet door closed"
+      - script.execute: sleep_screen
+
+text_sensor:
+  # Local HH:MM a running boost ends, empty when none; display-only, for the
+  # Heating dashboard's "Boost until" row. Text, not a timestamp: sensor
+  # states are 32-bit floats and cannot hold an epoch to the minute.
+  - platform: template
+    id: heat_boost_until_txt
+    name: "Heating Boost Until"
+    update_interval: 30s
+    lambda: |-
+      uint32_t b = id(heat_boost_until);
+      std::string s;
+      ESPTime now = id(ha_time).now();
+      if (b != 0 && (int32_t) (millis() - b) < 0 && now.is_valid()) {
+        ESPTime end = ESPTime::from_epoch_local(now.timestamp + (time_t) ((b - millis()) / 1000));
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%02d:%02d", end.hour, end.minute);
+        s = buf;
+      }
+      if (id(heat_boost_until_txt).has_state() && id(heat_boost_until_txt).state == s) return {};
+      return s;
+  - platform: template
+    id: hw_boost_until_txt
+    name: "Hot Water Boost Until"
+    update_interval: 30s
+    lambda: |-
+      uint32_t b = id(hw_boost_until);
+      std::string s;
+      ESPTime now = id(ha_time).now();
+      if (b != 0 && (int32_t) (millis() - b) < 0 && now.is_valid()) {
+        ESPTime end = ESPTime::from_epoch_local(now.timestamp + (time_t) ((b - millis()) / 1000));
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%02d:%02d", end.hour, end.minute);
+        s = buf;
+      }
+      if (id(hw_boost_until_txt).has_state() && id(hw_boost_until_txt).state == s) return {};
+      return s;
+  - platform: debug
+    reset_reason:
+      id: reset_reason
+      name: "Reset Reason"
+      # Fires once the debug component knows the reason (on_boot would race
+      # it at the same setup priority). Serial only: see api.on_client_connected.
+      on_value:
+        - logger.log:
+            tag: heating
+            level: INFO
+            format: "Boot: reset_reason=%s"
+            args: ['x.c_str()']
+
+  - platform: wifi_info
+    ip_address:
+      name: "IP Address"
+    ssid:
+      name: "SSID"
+    bssid:
+      name: "BSSID"
+    mac_address:
+      name: "MAC Address"
+
+  # The Main page schedule lines ("On until 19:30"), from the HA Scheduler via
+  # configuration.yaml's template sensors. No name, so not re-exported to HA.
+  - platform: homeassistant
+    id: heat_sched_text
+    entity_id: sensor.heating_schedule_next
+    on_value:
+      - script.execute: refresh_ui
+  - platform: homeassistant
+    id: hw_sched_text
+    entity_id: sensor.hot_water_schedule_next
+    on_value:
+      - script.execute: refresh_ui
+
+  # The whole week per channel and away mode's end, for the flash cache (see
+  # cache_store and local_tick). The epoch comes as text because sensor states
+  # are 32-bit floats. No name, so not re-exported to HA.
+  - platform: homeassistant
+    id: heat_export
+    entity_id: sensor.heating_schedule_export
+    on_value:
+      - script.execute:
+          id: cache_store
+          ch: 0
+          value: !lambda "return x;"
+  - platform: homeassistant
+    id: hw_export
+    entity_id: sensor.hot_water_schedule_export
+    on_value:
+      - script.execute:
+          id: cache_store
+          ch: 1
+          value: !lambda "return x;"
+  - platform: homeassistant
+    id: away_export
+    entity_id: sensor.heating_away_until_epoch
+    on_value:
+      - script.execute:
+          id: cache_store
+          ch: 2
+          value: !lambda "return x;"
+
+  # Local time the cached schedule or away end last changed; empty when never.
+  - platform: template
+    id: cache_updated_txt
+    name: "Schedule Cache Updated"
+    update_interval: 60s
+    lambda: |-
+      std::string s;
+      if (id(cache_updated) > 1) {
+        ESPTime at = ESPTime::from_epoch_local((time_t) id(cache_updated));
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u", (unsigned) at.year, (unsigned) at.month,
+                 (unsigned) at.day_of_month, (unsigned) at.hour, (unsigned) at.minute);
+        s = buf;
+      }
+      if (id(cache_updated_txt).has_state() && id(cache_updated_txt).state == s) return {};
+      return s;
+
+  # Radiators page: each TRV's climate state (unavailable/unknown blanks the
+  # row) and hvac_action (heating = valve open). No name, so not re-exported.
+  - platform: homeassistant
+    id: rad_hall_state
+    entity_id: climate.hall_radiator_thermostat
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_hall_action
+    entity_id: climate.hall_radiator_thermostat
+    attribute: hvac_action
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_main_bedroom_state
+    entity_id: climate.main_bedroom_radiator_thermostat
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_main_bedroom_action
+    entity_id: climate.main_bedroom_radiator_thermostat
+    attribute: hvac_action
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_front_bedroom_state
+    entity_id: climate.front_bedroom_radiator_thermostat
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_front_bedroom_action
+    entity_id: climate.front_bedroom_radiator_thermostat
+    attribute: hvac_action
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_bedroom_3_state
+    entity_id: climate.bedroom_3_radiator_thermostat
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_bedroom_3_action
+    entity_id: climate.bedroom_3_radiator_thermostat
+    attribute: hvac_action
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_office_state
+    entity_id: climate.office_radiator_thermostat
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_office_action
+    entity_id: climate.office_radiator_thermostat
+    attribute: hvac_action
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_dresser_state
+    entity_id: climate.dresser_radiator_thermostat
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_dresser_action
+    entity_id: climate.dresser_radiator_thermostat
+    attribute: hvac_action
+    on_value:
+      - script.execute: refresh_rads
+
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi Signal"
+    update_interval: 60s
+
+  # Uncalibrated die temperature: a trend signal for the chip, not the
+  # enclosure air temperature.
+  - platform: internal_temperature
+    name: "Chip Temperature"
+    update_interval: 60s
+
+  - platform: debug
+    free:
+      name: "Heap Free"
+    block:
+      name: "Heap Max Block"
+    loop_time:
+      name: "Loop Time"
+
+  # Hot-water tank probes, on a separate ESPHome node (not included), imported
+  # from HA for the Tank page. No name, so not re-exported to HA.
+  - platform: homeassistant
+    id: tank_hot_outlet
+    entity_id: sensor.attic_hot_water_hot_outlet
+    on_value:
+      - script.execute: refresh_tanks
+  - platform: homeassistant
+    id: tank_secondary_return
+    entity_id: sensor.attic_hot_water_secondary_return
+    on_value:
+      - script.execute: refresh_tanks
+  - platform: homeassistant
+    id: tank_coil_high
+    entity_id: sensor.attic_hot_water_primary_coil_high
+    on_value:
+      - script.execute: refresh_tanks
+  - platform: homeassistant
+    id: tank_coil_low
+    entity_id: sensor.attic_hot_water_primary_coil_low
+    on_value:
+      - script.execute: refresh_tanks
+  - platform: homeassistant
+    id: tank_overflow
+    entity_id: sensor.attic_hot_water_overflow
+    on_value:
+      - script.execute: refresh_tanks
+
+  # Radiators page: each TRV's current temperature and setpoint (climate
+  # attributes). No name, so not re-exported to
+  # HA.
+  - platform: homeassistant
+    id: rad_hall_cur
+    entity_id: climate.hall_radiator_thermostat
+    attribute: current_temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_hall_set
+    entity_id: climate.hall_radiator_thermostat
+    attribute: temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_main_bedroom_cur
+    entity_id: climate.main_bedroom_radiator_thermostat
+    attribute: current_temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_main_bedroom_set
+    entity_id: climate.main_bedroom_radiator_thermostat
+    attribute: temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_front_bedroom_cur
+    entity_id: climate.front_bedroom_radiator_thermostat
+    attribute: current_temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_front_bedroom_set
+    entity_id: climate.front_bedroom_radiator_thermostat
+    attribute: temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_bedroom_3_cur
+    entity_id: climate.bedroom_3_radiator_thermostat
+    attribute: current_temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_bedroom_3_set
+    entity_id: climate.bedroom_3_radiator_thermostat
+    attribute: temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_office_cur
+    entity_id: climate.office_radiator_thermostat
+    attribute: current_temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_office_set
+    entity_id: climate.office_radiator_thermostat
+    attribute: temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_dresser_cur
+    entity_id: climate.dresser_radiator_thermostat
+    attribute: current_temperature
+    on_value:
+      - script.execute: refresh_rads
+  - platform: homeassistant
+    id: rad_dresser_set
+    entity_id: climate.dresser_radiator_thermostat
+    attribute: temperature
+    on_value:
+      - script.execute: refresh_rads
+
+# Boost 1h, on screen and in HA: the relay goes on for 60 minutes, then
+# boost_tick releases it unless the schedule in charge wants it on (see
+# boost_end). Turning the relay off (any source) cancels the boost, and so do the
+# Boost Cancel buttons (HA only; the Heating dashboard's boost buttons toggle).
+button:
+  - platform: template
+    id: heat_boost
+    name: "Heating Boost 1h"
+    on_press:
+      - lambda: |-
+          uint32_t until = millis() + 3600000UL;
+          id(heat_boost_until) = until == 0 ? 1 : until;
+          ESP_LOGI("heating", "Boost: Heating on for 60 min");
+          if (!id(heating_relay).state) {
+            id(relay_source) = "boost";
+            id(heating_relay).turn_on();
+          }
+      - component.update: heat_boost_until_txt
+      - script.execute: refresh_ui
+  - platform: template
+    id: heat_boost_cancel
+    name: "Heating Boost Cancel"
+    on_press:
+      - if:
+          condition:
+            lambda: "return id(heat_boost_until) != 0;"
+          then:
+            - script.execute:
+                id: boost_end
+                ch: 0
+                cancelled: true
+            - component.update: heat_boost_until_txt
+            - script.execute: refresh_ui
+  - platform: template
+    id: hw_boost
+    name: "Hot Water Boost 1h"
+    on_press:
+      - lambda: |-
+          uint32_t until = millis() + 3600000UL;
+          id(hw_boost_until) = until == 0 ? 1 : until;
+          ESP_LOGI("heating", "Boost: Hot Water on for 60 min");
+          if (!id(hotwater_relay).state) {
+            id(relay_source) = "boost";
+            id(hotwater_relay).turn_on();
+          }
+      - component.update: hw_boost_until_txt
+      - script.execute: refresh_ui
+  - platform: template
+    id: hw_boost_cancel
+    name: "Hot Water Boost Cancel"
+    on_press:
+      - if:
+          condition:
+            lambda: "return id(hw_boost_until) != 0;"
+          then:
+            - script.execute:
+                id: boost_end
+                ch: 1
+                cancelled: true
+            - component.update: hw_boost_until_txt
+            - script.execute: refresh_ui
+
+# No climate/thermostat on the device.
+#
+# The relay board is active-low (bench record: grounding an input activates
+# that relay), hence `inverted: true` below — switch ON in HA drives the pin
+# LOW to energise the relay. `restore_mode: ALWAYS_OFF` forces both relays
+# released after every boot/reset rather than restoring prior state; once HA
+# reconnects, automation 1794162108979 sets each relay to what the HA
+# schedule wants. With HA down they stay off until the cached schedule takes
+# over 5 minutes after boot (local_tick, once the clock is set) or a toggle.
+# The on_turn_on/on_turn_off triggers only log (tag `heating`, INFO, with the
+# `source=` that caused the change), mirror the state onto the Main page's
+# switch and labels, and (on turn-off) cancel any running boost; they do not
+# change relay behaviour.
+# The Home Assistant entity ids are `switch.heating_controller_heating_relay` and
+# `switch.heating_controller_hot_water_relay`. They are set in its entity
+# registry, so they differ from the names below on purpose.
+switch:
+  - platform: gpio
+    id: heating_relay
+    name: "Heating"
+    pin:
+      number: GPIO22
+      inverted: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - logger.log:
+          tag: heating
+          level: INFO
+          format: "Heating Relay: ON source=%s"
+          args: ['id(relay_source).c_str()']
+      - globals.set:
+          id: relay_source
+          value: '"ha"'
+      - if:
+          condition:
+            lambda: "return id(ui_ready);"
+          then:
+            - lvgl.widget.update:
+                id: heat_sw
+                state:
+                  checked: true
+            - script.execute: refresh_ui
+    on_turn_off:
+      - logger.log:
+          tag: heating
+          level: INFO
+          format: "Heating Relay: OFF source=%s"
+          args: ['id(relay_source).c_str()']
+      - globals.set:
+          id: relay_source
+          value: '"ha"'
+      - globals.set:
+          id: heat_boost_until
+          value: "0"
+      - component.update: heat_boost_until_txt
+      - if:
+          condition:
+            lambda: "return id(ui_ready);"
+          then:
+            - lvgl.widget.update:
+                id: heat_sw
+                state:
+                  checked: false
+            - script.execute: refresh_ui
+
+  - platform: gpio
+    id: hotwater_relay
+    name: "Hot Water"
+    pin:
+      number: GPIO27
+      inverted: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - logger.log:
+          tag: heating
+          level: INFO
+          format: "Hot Water Relay: ON source=%s"
+          args: ['id(relay_source).c_str()']
+      - globals.set:
+          id: relay_source
+          value: '"ha"'
+      - if:
+          condition:
+            lambda: "return id(ui_ready);"
+          then:
+            - lvgl.widget.update:
+                id: hw_sw
+                state:
+                  checked: true
+            - script.execute: refresh_ui
+    on_turn_off:
+      - logger.log:
+          tag: heating
+          level: INFO
+          format: "Hot Water Relay: OFF source=%s"
+          args: ['id(relay_source).c_str()']
+      - globals.set:
+          id: relay_source
+          value: '"ha"'
+      - globals.set:
+          id: hw_boost_until
+          value: "0"
+      - component.update: hw_boost_until_txt
+      - if:
+          condition:
+            lambda: "return id(ui_ready);"
+          then:
+            - lvgl.widget.update:
+                id: hw_sw
+                state:
+                  checked: false
+            - script.execute: refresh_ui

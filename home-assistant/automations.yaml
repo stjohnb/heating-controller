@@ -1,0 +1,277 @@
+# Cut from automations.yaml: only the heating schedule and away-mode automations.
+# Helpers for radiator demand and towel dry mode are referenced but not included.
+- id: '1794162108979'
+  alias: Heating schedule — re-apply after controller reboot
+  description: >-
+    When the hall heating controller (esphome/heating.yaml) has just rebooted
+    (uptime < 10 min, including when HA starts after a shared power cut), set each relay to what the HA Scheduler currently wants
+    (binary_sensor.heating_schedule_wants_on /
+    binary_sensor.hot_water_schedule_wants_on, configuration.yaml). Heating
+    is wanted only while its schedule wants it and the radiator TRVs are not
+    all satisfied (binary_sensor.heating_trvs_call_for_heat not off); when the
+    TRVs hold it off, input_boolean.heating_held_off_by_trvs is set so
+    automation 1794517430775 releases it later. While towel dry mode
+    (input_boolean.towel_dry_active) has closed the TRVs on purpose, TRV
+    demand is ignored and the hold is never set. Hot Water is unchanged. The
+    Scheduler integration fires the timed transitions itself; this only
+    catches up after a reboot (relays come up ALWAYS_OFF). A relay
+    already in the wanted state is left alone. No HA-side log line: the device
+    logs each resulting switch as `<Relay>: ON source=ha` at INFO, which
+    reaches the log store. While
+    away mode (input_boolean.heating_away_active, automation 1795782922674) is on, both wants-on sensors read
+    off, so a reboot leaves both relays off.
+  triggers:
+  # Only a controller reboot loses the relay state (ALWAYS_OFF); a Wi-Fi blip
+  # or an HA restart must not undo a manual toggle or cancel a Boost 1h.
+  - trigger: numeric_state
+    entity_id: sensor.hall_heating_controller_uptime
+    below: 600
+  - trigger: homeassistant
+    event: start
+  conditions:
+  - condition: template
+    value_template: >-
+      {{ states('sensor.hall_heating_controller_uptime') | float(99999) < 600 }}
+  actions:
+  - wait_template: >-
+      {{ has_value('binary_sensor.heating_schedule_wants_on')
+         and has_value('binary_sensor.hot_water_schedule_wants_on')
+         and has_value('binary_sensor.heating_trvs_call_for_heat') }}
+    timeout: '00:02:00'
+    continue_on_timeout: true
+  # Heating is wanted only while the schedule wants it and the radiator TRVs
+  # have not all been satisfied (binary_sensor.heating_trvs_call_for_heat not
+  # `off`; unknown counts as calling, so the schedule wins). When the schedule
+  # wants it but the TRVs hold it off, mark the hold so automation
+  # 1794517430775 switches the relay on once a TRV calls for heat. Towel dry mode closes the TRVs on
+  # purpose, so while input_boolean.towel_dry_active is on TRV demand is
+  # ignored.
+  - if:
+    - condition: template
+      value_template: >-
+        {{ is_state('binary_sensor.heating_schedule_wants_on', 'on')
+           and is_state('binary_sensor.heating_trvs_call_for_heat', 'off')
+           and not is_state('input_boolean.towel_dry_active', 'on') }}
+    then:
+    - action: input_boolean.turn_on
+      target:
+        entity_id: input_boolean.heating_held_off_by_trvs
+  - variables:
+      heating_wanted: >-
+        {{ 'on' if is_state('binary_sensor.heating_schedule_wants_on', 'on')
+                   and (is_state('input_boolean.towel_dry_active', 'on')
+                        or not is_state('binary_sensor.heating_trvs_call_for_heat', 'off')) else 'off' }}
+  - if:
+    - condition: template
+      value_template: >-
+        {{ has_value('binary_sensor.heating_schedule_wants_on')
+           and has_value('switch.heating_controller_heating_relay')
+           and heating_wanted != states('switch.heating_controller_heating_relay') }}
+    then:
+    - action: "{{ 'switch.turn_on' if heating_wanted == 'on' else 'switch.turn_off' }}"
+      target:
+        entity_id: switch.heating_controller_heating_relay
+  - if:
+    - condition: template
+      value_template: >-
+        {{ has_value('binary_sensor.hot_water_schedule_wants_on')
+           and has_value('switch.heating_controller_hot_water_relay')
+           and states('binary_sensor.hot_water_schedule_wants_on') != states('switch.heating_controller_hot_water_relay') }}
+    then:
+    - action: >-
+        {{ 'switch.turn_on' if is_state('binary_sensor.hot_water_schedule_wants_on', 'on') else 'switch.turn_off' }}
+      target:
+        entity_id: switch.heating_controller_hot_water_relay
+  mode: single
+- id: '1795782922674'
+  alias: Heating — away mode
+  description: >-
+    Away mode (Heating dashboard "Away
+    until", script.heating_away_toggle) holds Heating and Hot Water off until
+    input_datetime.heating_away_until. While input_boolean.heating_away_active
+    is on, binary_sensor.heating_schedule_wants_on and
+    binary_sensor.hot_water_schedule_wants_on read off, so the firmware boost
+    end and automations 1794162108979, 1794517430775 and 1795705848591 never
+    switch a relay on. This automation undoes everything else: a Scheduler
+    on-transition or a plain manual switch-on is switched back off once the
+    relay has been on for 30 s (the grace automation 1794517430775 uses), while
+    a firmware Boost 1h (either channel) or the towel dry boost (Heating) runs
+    for its normal time and is switched off when it ends. Once the end time has
+    passed it calls script.heating_away_end, which starts a Boost 1h on both channels
+    whatever the schedules want. Every branch tests current state only, so the Core
+    start and 5-minute re-check triggers end an away mode whose time passed
+    while HA was down and catch a relay left on across a restart or a
+    controller reboot. Logs at info, an unconfirmed switch-off at warning,
+    under homeassistant.components.automation.heating_away.
+  triggers:
+  - trigger: time
+    at: input_datetime.heating_away_until
+    id: away_end_time
+  # Editing the picker while away re-times it; a past time ends away mode.
+  - trigger: state
+    entity_id: input_datetime.heating_away_until
+    to: ~
+    id: away_until_edited
+  - trigger: state
+    entity_id: switch.heating_controller_heating_relay
+    to: 'on'
+    for:
+      seconds: 30
+    id: heating_on
+  - trigger: state
+    entity_id: switch.heating_controller_hot_water_relay
+    to: 'on'
+    for:
+      seconds: 30
+    id: hot_water_on
+  - trigger: state
+    entity_id:
+    - switch.heating_controller_heating_relay
+    - switch.heating_controller_hot_water_relay
+    from: unavailable
+    id: relay_back
+  - trigger: state
+    entity_id:
+    - binary_sensor.hall_heating_controller_heating_boost_active
+    - binary_sensor.hall_heating_controller_hot_water_boost_active
+    - input_boolean.towel_dry_boost_active
+    to: 'off'
+    id: boost_ended
+  - trigger: homeassistant
+    event: start
+    id: ha_start
+  - trigger: time_pattern
+    minutes: /5
+    id: recheck
+  conditions:
+  - condition: state
+    entity_id: input_boolean.heating_away_active
+    state: 'on'
+  actions:
+  - if:
+    - condition: template
+      value_template: >-
+        {{ now().timestamp() >= state_attr('input_datetime.heating_away_until', 'timestamp') | float(0) }}
+    then:
+    - action: script.heating_away_end
+      data:
+        reason: reached end time
+    - stop: Away mode ended.
+  # Enforce: a relay on for 25 s (so a re-check never beats the 30 s grace or
+  # a boost whose sensor has not turned on yet) with no boost of its own
+  # running is switched off. Both relays are checked on every run.
+  - if:
+    - condition: state
+      entity_id: switch.heating_controller_heating_relay
+      state: 'on'
+      for:
+        seconds: 25
+    - condition: not
+      conditions:
+      - condition: state
+        entity_id: binary_sensor.hall_heating_controller_heating_boost_active
+        state: 'on'
+      - condition: state
+        entity_id: input_boolean.towel_dry_boost_active
+        state: 'on'
+    then:
+    - action: switch.turn_off
+      target:
+        entity_id: switch.heating_controller_heating_relay
+    - wait_template: "{{ is_state('switch.heating_controller_heating_relay', 'off') }}"
+      timeout: 10
+      continue_on_timeout: true
+    - action: system_log.write
+      data:
+        level: "{{ 'info' if is_state('switch.heating_controller_heating_relay', 'off') else 'warning' }}"
+        logger: homeassistant.components.automation.heating_away
+        message: >-
+          {% if is_state('switch.heating_controller_heating_relay', 'off') -%}
+          Away mode: Heating relay switched off ({{ trigger.id }}).
+          {%- else -%}
+          Away mode: Heating relay switch-off ({{ trigger.id }}) not confirmed: switch.heating_controller_heating_relay
+          is still {{ states('switch.heating_controller_heating_relay') }} 10 s after switch.turn_off.
+          {%- endif %}
+  - if:
+    - condition: state
+      entity_id: switch.heating_controller_hot_water_relay
+      state: 'on'
+      for:
+        seconds: 25
+    - condition: not
+      conditions:
+      - condition: state
+        entity_id: binary_sensor.hall_heating_controller_hot_water_boost_active
+        state: 'on'
+    then:
+    - action: switch.turn_off
+      target:
+        entity_id: switch.heating_controller_hot_water_relay
+    - wait_template: "{{ is_state('switch.heating_controller_hot_water_relay', 'off') }}"
+      timeout: 10
+      continue_on_timeout: true
+    - action: system_log.write
+      data:
+        level: "{{ 'info' if is_state('switch.heating_controller_hot_water_relay', 'off') else 'warning' }}"
+        logger: homeassistant.components.automation.heating_away
+        message: >-
+          {% if is_state('switch.heating_controller_hot_water_relay', 'off') -%}
+          Away mode: Hot Water relay switched off ({{ trigger.id }}).
+          {%- else -%}
+          Away mode: Hot Water relay switch-off ({{ trigger.id }}) not confirmed: switch.heating_controller_hot_water_relay
+          is still {{ states('switch.heating_controller_hot_water_relay') }} 10 s after switch.turn_off.
+          {%- endif %}
+  mode: queued
+  max: 10
+- id: '1797146645708'
+  alias: Heating — away +24h from the touchscreen
+  description: >-
+    The hall heating controller's Away
+    +24h button fires event esphome.heating_away_plus_24h. With away mode
+    (input_boolean.heating_away_active) on, it moves
+    input_datetime.heating_away_until 24 hours later (counting from now if
+    the end time has already passed); automation 1795782922674 re-times
+    itself from the helper change. With away mode off, it sets the end time
+    to 24 hours from now and starts away mode through
+    script.heating_away_toggle, the dashboard's start path. Queued, so a
+    second tap waits for the start and then extends. Cancel stays
+    dashboard-only. Logs at info under
+    homeassistant.components.automation.heating_away.
+  triggers:
+  - trigger: event
+    event_type: esphome.heating_away_plus_24h
+  actions:
+  - if:
+    - condition: state
+      entity_id: input_boolean.heating_away_active
+      state: 'on'
+    then:
+    - action: input_datetime.set_datetime
+      target:
+        entity_id: input_datetime.heating_away_until
+      data:
+        timestamp: >-
+          {{ [state_attr('input_datetime.heating_away_until', 'timestamp') | float(0), now().timestamp()] | max + 86400 }}
+    - action: system_log.write
+      data:
+        level: info
+        logger: homeassistant.components.automation.heating_away
+        message: >-
+          Away mode extended from the touchscreen until
+          {{ state_attr('input_datetime.heating_away_until', 'timestamp') | float(0) | timestamp_custom('%Y-%m-%d %H:%M') }}.
+    else:
+    - action: input_datetime.set_datetime
+      target:
+        entity_id: input_datetime.heating_away_until
+      data:
+        timestamp: "{{ now().timestamp() + 86400 }}"
+    - action: system_log.write
+      data:
+        level: info
+        logger: homeassistant.components.automation.heating_away
+        message: >-
+          Away mode start requested from the touchscreen until
+          {{ state_attr('input_datetime.heating_away_until', 'timestamp') | float(0) | timestamp_custom('%Y-%m-%d %H:%M') }}.
+    - action: script.heating_away_toggle
+  mode: queued
+  max: 5

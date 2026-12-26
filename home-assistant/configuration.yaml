@@ -1,0 +1,293 @@
+# Cut from configuration.yaml: the away-mode helpers, the template sensors that
+# read the Scheduler integration's switch.schedule_* entities, and the ones that
+# export the week and away mode's end for the controller to cache.
+input_boolean:
+  # Away mode: while on, both
+  # *_schedule_wants_on sensors read off and automation 1795782922674 switches
+  # back off any relay left on without a Boost 1h or towel dry boost, until
+  # input_datetime.heating_away_until. Toggled by script.heating_away_toggle,
+  # ended by script.heating_away_end. No `initial:` so away mode survives the
+  # Core restart that follows every merge.
+  heating_away_active:
+    name: 'Heating away: active'
+    icon: mdi:home-export-outline
+
+input_datetime:
+  # When away mode ends, picked on the
+  # Heating dashboard. Automation 1795782922674 re-arms its `time` trigger
+  # from this restored value after a restart and ends away mode at start-up
+  # when it has already passed. No `initial:`.
+  heating_away_until:
+    name: Away until
+    has_date: true
+    has_time: true
+    icon: mdi:calendar-clock
+
+template:
+  - binary_sensor:
+      # On when an enabled Scheduler switch targeting the relay is currently
+      # inside a slot whose action is switch.turn_on (actions[current_slot]; the
+      # integration wraps slots at midnight). A gap between slots reads off.
+      # Always off while away mode (input_boolean.heating_away_active)
+      # is on, so the firmware boost end and
+      # automations 1794162108979, 1794517430775 and 1795705848591 keep the
+      # relays off with no logic of their own.
+      # Imported by
+      # esphome/heating.yaml (a Boost 1h ending keeps the relay on when this is
+      # on) and read by automation 1794162108979, which re-applies it when the
+      # controller reboots. Off when no schedule targets the relay.
+      - name: Heating Schedule Wants On
+        unique_id: heating_schedule_wants_on
+        state: >-
+          {%- set relay = 'switch.heating_controller_heating_relay' -%}
+          {%- set ns = namespace(on=false) -%}
+          {%- for s in states.switch if s.state not in ['off', 'unavailable', 'unknown']
+                and relay in (s.attributes.get('entities') or []) and s.attributes.get('next_trigger') -%}
+          {%- set acts = s.attributes.get('actions') or [] -%}
+          {%- set i = s.attributes.get('current_slot') -%}
+          {%- if i is number and i < acts | count and acts[i].service == 'switch.turn_on' -%}
+          {%- set ns.on = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.on and not is_state('input_boolean.heating_away_active', 'on') }}
+      - name: Hot Water Schedule Wants On
+        unique_id: hot_water_schedule_wants_on
+        state: >-
+          {%- set relay = 'switch.heating_controller_hot_water_relay' -%}
+          {%- set ns = namespace(on=false) -%}
+          {%- for s in states.switch if s.state not in ['off', 'unavailable', 'unknown']
+                and relay in (s.attributes.get('entities') or []) and s.attributes.get('next_trigger') -%}
+          {%- set acts = s.attributes.get('actions') or [] -%}
+          {%- set i = s.attributes.get('current_slot') -%}
+          {%- if i is number and i < acts | count and acts[i].service == 'switch.turn_on' -%}
+          {%- set ns.on = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.on and not is_state('input_boolean.heating_away_active', 'on') }}
+  - sensor:
+      # The hall heating controller's Main page schedule lines
+      # (esphome/heating.yaml imports these).
+      # The live Scheduler integration (UI-managed switch.schedule_*) is the
+      # only editable schedule for the two relays. On/Off uses the same
+      # actions[current_slot] test as the matching *_schedule_wants_on sensor;
+      # the time is the next change of the schedule's wanted state, walking the
+      # slots and skipping consecutive same-action slots (including the off
+      # slots split at midnight). Weekday-restricted or unwalkable schedules
+      # fall back to `next_trigger`. With several enabled schedules on one
+      # relay: "On until" the soonest end among the on ones, else "Off until"
+      # the soonest start among all.
+      # Reads "On until 19:30", "Off until 06:00
+      # tomorrow", "Off until 06:00 Sat", or "No HA schedule" when no enabled
+      # schedule targets it. While away mode is on it reads "Away until 18:00 Sat" from
+      # input_datetime.heating_away_until instead (" 5 Dec" a week or more out).
+      - name: Heating Schedule Next
+        unique_id: heating_schedule_next
+        state: >-
+          {%- if is_state('input_boolean.heating_away_active', 'on') -%}
+          {%- set at = as_local(as_datetime(state_attr('input_datetime.heating_away_until', 'timestamp') | float(0))) -%}
+          {%- set days = (at.date() - now().date()).days -%}
+          Away until {{ at.strftime('%H:%M') }}
+          {{- '' if days <= 0 else (' tomorrow' if days == 1 else (' ' ~ at.strftime('%a') if days < 7 else ' ' ~ at.strftime('%-d %b'))) }}
+          {%- else -%}
+          {%- set relay = 'switch.heating_controller_heating_relay' -%}
+          {%- set ns = namespace(on_t=none, off_t=none) -%}
+          {%- set pat = '^[0-9:]{8} - [0-9:]{8}$' -%}
+          {%- for s in states.switch if s.state not in ['off', 'unavailable', 'unknown']
+                and relay in (s.attributes.get('entities') or []) and s.attributes.get('next_trigger') -%}
+          {%- set acts = s.attributes.get('actions') or [] -%}
+          {%- set slots = s.attributes.get('timeslots') or [] -%}
+          {%- set n = acts | count -%}
+          {%- set i = s.attributes.get('current_slot') -%}
+          {%- set on = i is number and i < n and acts[i].service == 'switch.turn_on' -%}
+          {%- set j0 = i if on else s.attributes.get('next_slot') -%}
+          {%- set w = namespace(t=as_datetime(s.attributes.next_trigger), hms=none) -%}
+          {%- if s.attributes.get('weekdays') == ['daily'] and j0 is number and j0 < n
+                and slots | select('match', pat) | list | count == n -%}
+          {%- for k in range(n) if w.hms is none -%}
+          {%- set j = (j0 + k) % n -%}
+          {%- set nx = (j + 1) % n -%}
+          {%- set end = slots[j].split(' - ')[1] -%}
+          {%- if on and not (acts[nx].service == 'switch.turn_on' and slots[nx].split(' - ')[0] == end) -%}
+          {%- set w.hms = end -%}
+          {%- elif not on and acts[j].service == 'switch.turn_on' -%}
+          {%- set w.hms = slots[j].split(' - ')[0] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if w.hms is not none -%}
+          {%- set c = today_at(w.hms) -%}
+          {%- set w.t = c if c > now() else c + timedelta(days=1) -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- if w.t is not none and on and (ns.on_t is none or w.t < ns.on_t) -%}
+          {%- set ns.on_t = w.t -%}
+          {%- elif w.t is not none and not on and (ns.off_t is none or w.t < ns.off_t) -%}
+          {%- set ns.off_t = w.t -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set t = ns.on_t if ns.on_t is not none else ns.off_t -%}
+          {%- if t is none -%}
+          No HA schedule
+          {%- else -%}
+          {%- set lt = as_local(t) -%}
+          {%- set days = (lt.date() - now().date()).days -%}
+          {{ 'On' if ns.on_t is not none else 'Off' }} until {{ lt.strftime('%H:%M') }}
+          {{- '' if days <= 0 else (' tomorrow' if days == 1 else ' ' ~ lt.strftime('%a')) }}
+          {%- endif -%}
+          {%- endif -%}
+      - name: Hot Water Schedule Next
+        unique_id: hot_water_schedule_next
+        state: >-
+          {%- if is_state('input_boolean.heating_away_active', 'on') -%}
+          {%- set at = as_local(as_datetime(state_attr('input_datetime.heating_away_until', 'timestamp') | float(0))) -%}
+          {%- set days = (at.date() - now().date()).days -%}
+          Away until {{ at.strftime('%H:%M') }}
+          {{- '' if days <= 0 else (' tomorrow' if days == 1 else (' ' ~ at.strftime('%a') if days < 7 else ' ' ~ at.strftime('%-d %b'))) }}
+          {%- else -%}
+          {%- set relay = 'switch.heating_controller_hot_water_relay' -%}
+          {%- set ns = namespace(on_t=none, off_t=none) -%}
+          {%- set pat = '^[0-9:]{8} - [0-9:]{8}$' -%}
+          {%- for s in states.switch if s.state not in ['off', 'unavailable', 'unknown']
+                and relay in (s.attributes.get('entities') or []) and s.attributes.get('next_trigger') -%}
+          {%- set acts = s.attributes.get('actions') or [] -%}
+          {%- set slots = s.attributes.get('timeslots') or [] -%}
+          {%- set n = acts | count -%}
+          {%- set i = s.attributes.get('current_slot') -%}
+          {%- set on = i is number and i < n and acts[i].service == 'switch.turn_on' -%}
+          {%- set j0 = i if on else s.attributes.get('next_slot') -%}
+          {%- set w = namespace(t=as_datetime(s.attributes.next_trigger), hms=none) -%}
+          {%- if s.attributes.get('weekdays') == ['daily'] and j0 is number and j0 < n
+                and slots | select('match', pat) | list | count == n -%}
+          {%- for k in range(n) if w.hms is none -%}
+          {%- set j = (j0 + k) % n -%}
+          {%- set nx = (j + 1) % n -%}
+          {%- set end = slots[j].split(' - ')[1] -%}
+          {%- if on and not (acts[nx].service == 'switch.turn_on' and slots[nx].split(' - ')[0] == end) -%}
+          {%- set w.hms = end -%}
+          {%- elif not on and acts[j].service == 'switch.turn_on' -%}
+          {%- set w.hms = slots[j].split(' - ')[0] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if w.hms is not none -%}
+          {%- set c = today_at(w.hms) -%}
+          {%- set w.t = c if c > now() else c + timedelta(days=1) -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- if w.t is not none and on and (ns.on_t is none or w.t < ns.on_t) -%}
+          {%- set ns.on_t = w.t -%}
+          {%- elif w.t is not none and not on and (ns.off_t is none or w.t < ns.off_t) -%}
+          {%- set ns.off_t = w.t -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set t = ns.on_t if ns.on_t is not none else ns.off_t -%}
+          {%- if t is none -%}
+          No HA schedule
+          {%- else -%}
+          {%- set lt = as_local(t) -%}
+          {%- set days = (lt.date() - now().date()).days -%}
+          {{ 'On' if ns.on_t is not none else 'Off' }} until {{ lt.strftime('%H:%M') }}
+          {{- '' if days <= 0 else (' tomorrow' if days == 1 else ' ' ~ lt.strftime('%a')) }}
+          {%- endif -%}
+          {%- endif -%}
+      # Each relay's whole weekly schedule, for the heating controller to cache
+      # in flash and run itself while HA is down (esphome/heating.yaml imports
+      # these). Format: `v1`, then per enabled schedule
+      # ` <weekday mask hex>:<HHMM-HHMM>,...`, on slots only,
+      # mask bit 0 = Monday, e.g. "v1 7F:1000-1030,1830-2130". Deleted and
+      # disabled schedules are left out, so with none left it is a bare `v1`,
+      # "nothing scheduled". `workday` is Monday to Friday. `invalid` (an on
+      # slot that is sunrise-based or a point in time, or more than 250
+      # characters) makes the controller keep its last good copy.
+      # Availability is Scheduler readiness, never whether a schedule exists:
+      # the entry behind the device named "Scheduler" is loaded and none of its
+      # entities is still starting. `unknown` is a schedule's state for about
+      # 10 s after Core start, when the enabled filter would skip it and yield
+      # a false empty week. now() forces a re-render each minute, because a
+      # config entry's state change triggers none.
+      - name: Heating Schedule Export
+        unique_id: heating_schedule_export
+        state: >-
+          {%- set relay = 'switch.heating_controller_heating_relay' -%}
+          {%- set masks = {'mon': 1, 'tue': 2, 'wed': 4, 'thu': 8, 'fri': 16, 'sat': 32, 'sun': 64,
+                            'daily': 127, 'workday': 31, 'weekend': 96} -%}
+          {%- set ns = namespace(out='v1', bad=false) -%}
+          {%- for s in states.switch if s.state not in ['off', 'unavailable', 'unknown']
+                and relay in (s.attributes.get('entities') or []) and s.attributes.get('next_trigger') -%}
+          {%- set acts = s.attributes.get('actions') or [] -%}
+          {%- set w = namespace(mask=0, slots=[]) -%}
+          {%- for d in s.attributes.get('weekdays') or [] -%}
+          {%- if d in masks -%}
+          {%- set w.mask = w.mask | bitwise_or(masks[d]) -%}
+          {%- else -%}
+          {%- set ns.bad = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- for slot in s.attributes.get('timeslots') or [] -%}
+          {%- if loop.index0 < acts | count and acts[loop.index0].service == 'switch.turn_on' -%}
+          {%- if slot is match('^[0-9:]{8} - [0-9:]{8}$') -%}
+          {%- set w.slots = w.slots + [slot[0:2] ~ slot[3:5] ~ '-' ~ slot[11:13] ~ slot[14:16]] -%}
+          {%- else -%}
+          {%- set ns.bad = true -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if w.slots | count > 0 -%}
+          {%- set ns.out = ns.out ~ ' ' ~ '%02X' | format(w.mask) ~ ':' ~ w.slots | join(',') -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ 'invalid' if ns.bad or ns.out | length > 250 else ns.out }}
+        availability: &scheduler_ready >-
+          {%- set tick = now() -%}
+          {%- set dev = device_id('Scheduler') -%}
+          {%- set entry = device_attr(dev, 'config_entry_id') if dev else none -%}
+          {%- set ns = namespace(ready=entry is string
+                and config_entry_attr(entry, 'domain') == 'scheduler'
+                and config_entry_attr(entry, 'state') == 'loaded') -%}
+          {%- set ids = device_entities(dev) if dev else [] -%}
+          {%- for s in states.switch if s.entity_id in ids -%}
+          {%- if s.state in ['unavailable', 'unknown'] or s.attributes.get('timeslots') is none -%}
+          {%- set ns.ready = false -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.ready }}
+      - name: Hot Water Schedule Export
+        unique_id: hot_water_schedule_export
+        state: >-
+          {%- set relay = 'switch.heating_controller_hot_water_relay' -%}
+          {%- set masks = {'mon': 1, 'tue': 2, 'wed': 4, 'thu': 8, 'fri': 16, 'sat': 32, 'sun': 64,
+                            'daily': 127, 'workday': 31, 'weekend': 96} -%}
+          {%- set ns = namespace(out='v1', bad=false) -%}
+          {%- for s in states.switch if s.state not in ['off', 'unavailable', 'unknown']
+                and relay in (s.attributes.get('entities') or []) and s.attributes.get('next_trigger') -%}
+          {%- set acts = s.attributes.get('actions') or [] -%}
+          {%- set w = namespace(mask=0, slots=[]) -%}
+          {%- for d in s.attributes.get('weekdays') or [] -%}
+          {%- if d in masks -%}
+          {%- set w.mask = w.mask | bitwise_or(masks[d]) -%}
+          {%- else -%}
+          {%- set ns.bad = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- for slot in s.attributes.get('timeslots') or [] -%}
+          {%- if loop.index0 < acts | count and acts[loop.index0].service == 'switch.turn_on' -%}
+          {%- if slot is match('^[0-9:]{8} - [0-9:]{8}$') -%}
+          {%- set w.slots = w.slots + [slot[0:2] ~ slot[3:5] ~ '-' ~ slot[11:13] ~ slot[14:16]] -%}
+          {%- else -%}
+          {%- set ns.bad = true -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if w.slots | count > 0 -%}
+          {%- set ns.out = ns.out ~ ' ' ~ '%02X' | format(w.mask) ~ ':' ~ w.slots | join(',') -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ 'invalid' if ns.bad or ns.out | length > 250 else ns.out }}
+        availability: *scheduler_ready
+      # Away mode's end as a Unix epoch, 0 while away mode is off; cached by the
+      # controller beside the two exports above so it stays off while HA is down.
+      - name: Heating Away Until Epoch
+        unique_id: heating_away_until_epoch
+        state: >-
+          {{ state_attr('input_datetime.heating_away_until', 'timestamp') | int(0)
+             if is_state('input_boolean.heating_away_active', 'on') else 0 }}
+        availability: >-
+          {{ has_value('input_boolean.heating_away_active') and has_value('input_datetime.heating_away_until') }}

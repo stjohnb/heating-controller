@@ -1,0 +1,200 @@
+# Cut from dashboards/heating.yaml: the boost, away-mode and schedule cards.
+views:
+  - title: Heating
+    icon: mdi:radiator
+    type: sections
+    max_columns: 4
+    cards: []
+    sections:
+      - type: grid
+        column_span: 2
+        cards:
+          - type: heading
+            heading_style: title
+            heading: Heating & hot water schedule
+            icon: mdi:calendar-clock
+          # Boost buttons toggle: with no boost running they press the firmware's
+          # Boost 1h; while one runs (boost-active sensor on) the same-looking
+          # button presses Boost Cancel. The relay state shown is the commanded
+          # state. "Boost until" appears while a boost runs.
+          - type: horizontal-stack
+            grid_options:
+              columns: full
+            cards:
+              - type: vertical-stack
+                cards:
+                  - type: conditional
+                    conditions:
+                      - condition: state
+                        entity: binary_sensor.hall_heating_controller_heating_boost_active
+                        state_not: 'on'
+                    card:
+                      type: button
+                      entity: switch.heating_controller_heating_relay
+                      name: Boost Heating 1h
+                      icon: mdi:radiator
+                      show_name: true
+                      show_icon: true
+                      show_state: true
+                      tap_action:
+                        action: perform-action
+                        perform_action: button.press
+                        target:
+                          entity_id: button.hall_heating_controller_heating_boost_1h
+                      hold_action:
+                        action: more-info
+                  - type: conditional
+                    conditions:
+                      - condition: state
+                        entity: binary_sensor.hall_heating_controller_heating_boost_active
+                        state: 'on'
+                    card:
+                      type: button
+                      entity: switch.heating_controller_heating_relay
+                      name: Boost Heating 1h
+                      icon: mdi:radiator
+                      show_name: true
+                      show_icon: true
+                      show_state: true
+                      tap_action:
+                        action: perform-action
+                        perform_action: button.press
+                        target:
+                          entity_id: button.hall_heating_controller_heating_boost_cancel
+                      hold_action:
+                        action: more-info
+                  - type: conditional
+                    conditions:
+                      - condition: state
+                        entity: binary_sensor.hall_heating_controller_heating_boost_active
+                        state: 'on'
+                    card:
+                      type: entities
+                      entities:
+                        - entity: sensor.hall_heating_controller_heating_boost_until
+                          name: Boost until
+                          icon: mdi:timer-sand
+              - type: vertical-stack
+                cards:
+                  - type: conditional
+                    conditions:
+                      - condition: state
+                        entity: binary_sensor.hall_heating_controller_hot_water_boost_active
+                        state_not: 'on'
+                    card:
+                      type: button
+                      entity: switch.heating_controller_hot_water_relay
+                      name: Boost Hot Water 1h
+                      icon: mdi:water-boiler
+                      show_name: true
+                      show_icon: true
+                      show_state: true
+                      tap_action:
+                        action: perform-action
+                        perform_action: button.press
+                        target:
+                          entity_id: button.hall_heating_controller_hot_water_boost_1h
+                      hold_action:
+                        action: more-info
+                  - type: conditional
+                    conditions:
+                      - condition: state
+                        entity: binary_sensor.hall_heating_controller_hot_water_boost_active
+                        state: 'on'
+                    card:
+                      type: button
+                      entity: switch.heating_controller_hot_water_relay
+                      name: Boost Hot Water 1h
+                      icon: mdi:water-boiler
+                      show_name: true
+                      show_icon: true
+                      show_state: true
+                      tap_action:
+                        action: perform-action
+                        perform_action: button.press
+                        target:
+                          entity_id: button.hall_heating_controller_hot_water_boost_cancel
+                      hold_action:
+                        action: more-info
+                  - type: conditional
+                    conditions:
+                      - condition: state
+                        entity: binary_sensor.hall_heating_controller_hot_water_boost_active
+                        state: 'on'
+                    card:
+                      type: entities
+                      entities:
+                        - entity: sensor.hall_heating_controller_hot_water_boost_until
+                          name: Boost until
+                          icon: mdi:timer-sand
+          # Away mode: Heating and Hot
+          # Water stay off until "Away until"; a Boost 1h or towel dry boost
+          # still runs. HA-driven (script.heating_away_toggle / automation
+          # 1795782922674); pressing again cancels and each relay follows its
+          # schedule.
+          - type: entities
+            title: Away
+            entities:
+              - entity: input_datetime.heating_away_until
+                name: Away until
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: input_boolean.heating_away_active
+                state_not: 'on'
+            grid_options:
+              columns: full
+            card:
+              type: button
+              entity: input_boolean.heating_away_active
+              name: Start away mode
+              icon: mdi:home-export-outline
+              show_name: true
+              show_icon: true
+              show_state: true
+              tap_action:
+                action: perform-action
+                perform_action: script.turn_on
+                target:
+                  entity_id: script.heating_away_toggle
+              hold_action:
+                action: more-info
+          - type: conditional
+            conditions:
+              - condition: state
+                entity: input_boolean.heating_away_active
+                state: 'on'
+            grid_options:
+              columns: full
+            card:
+              type: button
+              entity: input_boolean.heating_away_active
+              name: Away mode on — tap to cancel
+              icon: mdi:home-export-outline
+              show_name: true
+              show_icon: true
+              show_state: true
+              tap_action:
+                action: perform-action
+                perform_action: script.turn_on
+                target:
+                  entity_id: script.heating_away_toggle
+              hold_action:
+                action: more-info
+          # Today's schedule per relay plus its live state; tapping a bar
+          # opens the Scheduler editor (www/heating-schedule/schedule-card.js).
+          - type: custom:heating-schedule-card
+          # Schedules live in .storage (UI-managed Scheduler integration).
+          # Kept for Add and enable/disable.
+          - type: custom:scheduler-card
+            title: Edit schedules
+            include:
+              - switch.heating_controller_heating_relay
+              - switch.heating_controller_hot_water_relay
+            discover_existing: false
+            time_step: 15
+            customize:
+              switch.heating_controller_heating_relay:
+                name: Heating
+              switch.heating_controller_hot_water_relay:
+                name: Hot Water
